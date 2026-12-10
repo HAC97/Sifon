@@ -346,6 +346,8 @@ def main(argv: list[str] | None = None, app_factory: Callable | None = None) -> 
         server.stop(2)
         print("sifón no pudo iniciar; mirá el registro en " + str(data_dir / "logs" / "sifon.log"), file=sys.stderr)
         return 1
+    stop = data_dir / STOP_FILE
+    stop.unlink(missing_ok=True)  # a stale request from an earlier run; one sent from now on must count
     write_instance(data_dir, port)
 
     import yt_dlp.version
@@ -362,8 +364,6 @@ def main(argv: list[str] | None = None, app_factory: Callable | None = None) -> 
     _stop_on_break_signal()
     try:
         if args.no_window:
-            stop = data_dir / STOP_FILE
-            stop.unlink(missing_ok=True)
             while server._thread.is_alive() and not stop.exists():
                 time.sleep(0.3)
             stop.unlink(missing_ok=True)
