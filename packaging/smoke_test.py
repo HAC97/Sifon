@@ -91,6 +91,11 @@ class Running:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.health = wait_health(self.port, self.proc)
+        # The server answers /api/health a moment before the program writes instance.json and
+        # starts watching for the stop file, so wait for the file before checking or stopping it.
+        deadline = time.time() + 30
+        while self.health and not (data_dir / "instance.json").exists() and time.time() < deadline:
+            time.sleep(0.1)
 
     def stop(self, timeout=40.0) -> bool:
         (self.data_dir / "stop.request").write_text("stop")
