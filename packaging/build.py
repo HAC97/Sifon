@@ -110,7 +110,7 @@ def assemble(fetched: list[tools.Tool]) -> None:
         f"Bibliotecas de Python incluidas: yt-dlp {ytdlp}, yt-dlp-ejs {ejs} y las de requirements.txt.",
         "",
         "FFmpeg se distribuye bajo la LGPL v3 como bibliotecas compartidas (DLL) que podés reemplazar.",
-        "Código fuente de FFmpeg: https://ffmpeg.org/download.html (etiqueta n9.0.x);",
+        "Código fuente de FFmpeg: https://ffmpeg.org/download.html (etiqueta n9.1.x);",
         "scripts de la compilación: https://github.com/BtbN/FFmpeg-Builds",
     ]
     (licenses / "BUNDLED.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")

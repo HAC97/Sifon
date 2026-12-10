@@ -37,7 +37,7 @@ El paquete que se publica en Releases (`packaging/`) trae, además de las depend
 
 | Componente | Versión | Licencia | Notas |
 |---|---|---|---|
-| FFmpeg y FFprobe (compilación de BtbN) | n9.0.2 | LGPL v3 | Compilación **sin** `--enable-gpl`, como bibliotecas compartidas (DLL) que se pueden reemplazar. Incluye libmp3lame (LGPL), libopus y libvorbis, entre otras. Código fuente: https://ffmpeg.org/download.html (etiqueta n9.0.x). Scripts de compilación y lista de bibliotecas: https://github.com/BtbN/FFmpeg-Builds. El texto de la licencia va en `licenses\FFmpeg-LICENSE.txt` |
+| FFmpeg y FFprobe (compilación de BtbN) | n9.1 | LGPL v3 | Compilación **sin** `--enable-gpl`, como bibliotecas compartidas (DLL) que se pueden reemplazar. Incluye libmp3lame (LGPL), libopus y libvorbis, entre otras. Código fuente: https://ffmpeg.org/download.html (etiqueta n9.1.x). Scripts de compilación y lista de bibliotecas: https://github.com/BtbN/FFmpeg-Builds. El texto de la licencia va en `licenses\FFmpeg-LICENSE.txt` |
 | Deno | 2.9.7 | MIT | `licenses\Deno-LICENSE.md` |
 | Python (intérprete y biblioteca estándar, con Tcl/Tk) | 3.12.10 | PSF License; Tcl/Tk con licencia tipo BSD | |
 | PyInstaller (solo el cargador `sifon.exe`) | 6.22.3 | GPL-2.0-or-later con excepción del cargador | La excepción permite distribuir aplicaciones generadas con cualquier licencia |

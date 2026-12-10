@@ -18,7 +18,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-FFMPEG_ZIP = "ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip"
+FFMPEG_ZIP = "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
 FFMPEG_BASE = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
 DENO_VERSION = "2.9.7"
 DENO_ZIP = "deno-x86_64-pc-windows-msvc.zip"
