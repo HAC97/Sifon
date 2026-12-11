@@ -4,6 +4,7 @@ import pytest
 
 from app.errors import DownloadFailure, ErrorCode
 from evals.scoring import (
+    BLOCKED,
     FAIL,
     KNOWN_DEAD,
     KNOWN_DEAD_CASES,
@@ -34,11 +35,14 @@ def results_of(**counts):
 ENVIRONMENT_CODES = (ErrorCode.NETWORK, ErrorCode.LOGIN_REQUIRED)
 
 
-@pytest.mark.parametrize("code", ENVIRONMENT_CODES)
-def test_environment_download_failures_are_network(code):
+def test_network_download_failure_is_network():
+    assert classify_exception(DownloadFailure(ErrorCode.NETWORK)) == NETWORK
+
+
+def test_login_required_is_blocked():
     # LOGIN_REQUIRED is YouTube's bot check on CI IPs (weekly run 2026-10-05: 4 of 9 active cases
-    # were scored FAIL and the rate dropped to 56%).
-    assert classify_exception(DownloadFailure(code)) == NETWORK
+    # were scored FAIL and the rate dropped to 56%; as NETWORK every run since was INCONCLUSIVE).
+    assert classify_exception(DownloadFailure(ErrorCode.LOGIN_REQUIRED)) == BLOCKED
 
 
 @pytest.mark.parametrize("code", [c for c in ErrorCode if c not in ENVIRONMENT_CODES])
@@ -46,12 +50,23 @@ def test_other_download_failures_are_product_failures(code):
     assert classify_exception(DownloadFailure(code)) == FAIL
 
 
-def test_ci_run_of_2026_10_05_is_inconclusive_not_a_product_failure():
-    # 4 YouTube cases blocked by the bot check, 5 passing: used to be FAIL at 56%.
+def test_ci_runs_with_youtube_blocked_are_judged_on_the_other_sites():
+    # 4 YouTube cases blocked by the bot check, 5 passing: FAIL at 56% on 2026-10-05, then
+    # INCONCLUSIVE (44% network) on every weekly run from 2026-10-12 to 2026-11-30.
     blocked = [classify_exception(DownloadFailure(ErrorCode.LOGIN_REQUIRED)) for _ in range(4)]
     s = summarize([{"kind": k, "promote": False} for k in blocked + [PASS] * 5])
     assert s.counts[FAIL] == 0
-    assert s.verdict == VERDICT_INCONCLUSIVE
+    assert s.counts[BLOCKED] == 4
+    assert s.network_share == 0.0
+    assert s.verdict == VERDICT_PASS
+
+
+def test_blocked_is_not_retried():
+    assert should_retry(BLOCKED) is False
+
+
+def test_all_blocked_is_inconclusive():
+    assert summarize(results_of(blocked=9, known_dead=2)).verdict == VERDICT_INCONCLUSIVE
 
 
 @pytest.mark.parametrize(
@@ -140,7 +155,7 @@ def test_pass_is_not_retried():
 
 def test_rate_excludes_network_and_known_dead():
     s = summarize(results_of(pass_=8, fail=1, network=1, known_dead=2))
-    assert s.counts == {PASS: 8, FAIL: 1, NETWORK: 1, KNOWN_DEAD: 2}
+    assert s.counts == {PASS: 8, FAIL: 1, NETWORK: 1, BLOCKED: 0, KNOWN_DEAD: 2}
     assert s.rate == pytest.approx(8 / 9)
     assert s.network_share == pytest.approx(1 / 10)
     assert s.verdict == VERDICT_PASS
@@ -188,7 +203,7 @@ def test_empty_list_is_inconclusive():
     assert s.rate is None
     assert s.network_share == 0.0
     assert s.verdict == VERDICT_INCONCLUSIVE
-    assert s.counts == {PASS: 0, FAIL: 0, NETWORK: 0, KNOWN_DEAD: 0}
+    assert s.counts == {PASS: 0, FAIL: 0, NETWORK: 0, BLOCKED: 0, KNOWN_DEAD: 0}
 
 
 def test_only_known_dead_is_inconclusive():

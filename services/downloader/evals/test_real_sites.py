@@ -12,6 +12,7 @@ from app.jobs import Job
 from app.runtimes import js_runtimes_option
 from app.ytdlp_runner import run_download
 from evals.scoring import (
+    BLOCKED,
     DEAD_VIMEO_URL,
     FAIL,
     KNOWN_DEAD,
@@ -120,7 +121,7 @@ def run_and_classify(site, url, mode, audio_format) -> dict:
     return result
 
 
-LABEL = {PASS: "PASS", FAIL: "FAIL", NETWORK: "NETWORK", KNOWN_DEAD: "KNOWN_DEAD"}
+LABEL = {PASS: "PASS", FAIL: "FAIL", NETWORK: "NETWORK", BLOCKED: "BLOCKED", KNOWN_DEAD: "KNOWN_DEAD"}
 
 
 def test_download_success_rate_meets_threshold():
