@@ -246,7 +246,7 @@ Detalles técnicos y cómo reportar una vulnerabilidad: [`services/downloader/RE
 
 ## Versiones probadas y limitaciones
 
-El paquete de Windows (v0.2.1) incluye Python 3.12.10, PyInstaller 6.22.3, FFmpeg/FFprobe n9.0.2 (compilación LGPL de BtbN) y Deno 2.9.7, además de yt-dlp 2026.12.12, yt-dlp-ejs 0.9.0, curl-cffi 0.17.1, pywebview 6.2.1, pystray 0.19.5, winotify 1.1.0 y Pillow 13.0.0. Todo lo demás se probó el 2026-12-14 en Windows 11 Home (compilación 10.0.26300), con Python 3.12.10, FFmpeg/FFprobe n9.0.2, Deno 2.9.7, Node.js 26.13.1, yt-dlp 2026.12.12, yt-dlp-ejs 0.9.0, curl-cffi 0.17.1 y FastAPI 0.168.1. Otras versiones de Python (3.10, 3.11, 3.13) y de Windows no se probaron. Los resultados de las pruebas y las limitaciones están en [`CHANGELOG.md`](CHANGELOG.md) y en [`docs/release-notes-v0.2.1.md`](docs/release-notes-v0.2.1.md).
+El paquete de Windows (v0.2.1) incluye Python 3.12.10, PyInstaller 6.22.3, FFmpeg/FFprobe n9.1 (compilación LGPL de BtbN) y Deno 2.9.7, además de yt-dlp 2026.12.12, yt-dlp-ejs 0.9.0, curl-cffi 0.17.1, pywebview 6.2.1, pystray 0.19.5, winotify 1.1.0 y Pillow 13.0.0. Todo lo demás se probó el 2026-12-14 en Windows 11 Home (compilación 10.0.26300), con Python 3.12.10, FFmpeg/FFprobe 9.0.2, Deno 2.9.7, Node.js 26.13.1, yt-dlp 2026.12.12, yt-dlp-ejs 0.9.0, curl-cffi 0.17.1 y FastAPI 0.168.1. Otras versiones de Python (3.10, 3.11, 3.13) y de Windows no se probaron. Los resultados de las pruebas y las limitaciones están en [`CHANGELOG.md`](CHANGELOG.md) y en [`docs/release-notes-v0.2.1.md`](docs/release-notes-v0.2.1.md).
 
 ## Estructura
 

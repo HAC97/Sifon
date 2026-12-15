@@ -39,9 +39,11 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado
 ### Cambiado
 
 - El repositorio pasó a llamarse `HAC97/Sifon`: URLs actualizadas.
+- El paquete incluye **FFmpeg/FFprobe n9.1** (compilación LGPL de BtbN): BtbN dejó de publicar la n9.0 y el build fallaba con 404.
 
 ### Corregido
 
+- El smoke test del paquete espera a que sifón escriba `instance.json` antes de pedirle que termine, y una orden de cierre que llega justo al arrancar ya no se pierde (`packaging/smoke_test.py`, `app/desktop.py`).
 - Un video que solo ofrece alturas fuera de la lista fija (144p, 240p, …) no se podía bajar eligiéndolas: la API rechazaba la altura con 422. Ahora `height` acepta `best` o cualquier altura en píxeles.
 - "The playlist does not exist" se informa como `UNSUPPORTED_SITE`, no como `UNKNOWN`.
 - Página web, accesibilidad (auditoría en `anti-slop/audit-001-2026-10-07.md`):
