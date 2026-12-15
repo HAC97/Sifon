@@ -4,6 +4,8 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado
 
 ## [Sin publicar]
 
+## [0.2.1] - 2026-12-14
+
 ### Agregado
 
 - **Bandeja**: al cerrar la ventana de sifón queda en la bandeja (ícono cerca del reloj) con **Abrir sifón** y **Cerrar sifón** (`app/tray.py`, `pystray`); abrir sifón de nuevo con la ventana escondida también la trae al frente. Sin pystray/Pillow no hay bandeja y cerrar la ventana termina sifón.
@@ -49,7 +51,7 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado
   - En modo de contraste alto de Windows se siguen viendo el foco de la barra y la opción elegida.
   - Tests: contraste de los colores del CSS (`test_web.py`) y foco/contraste alto en el navegador (`tests/e2e/test_ui_smoke.py`).
 
-## [0.2.0] - sin fecha (pendiente de etiquetar)
+## [0.2.0] - 2026-10-02
 
 Primera versión con **ejecutable para Windows**: se baja el instalador desde Releases y no hace falta instalar nada más.
 
