@@ -10,7 +10,7 @@ from app.jobs import JobManager
 from app.main import create_app
 
 
-def fake_info(url):
+def fake_info(url, **_options):
     return {"title": "T", "thumbnail": None, "duration": 12, "uploader": "U", "heights": [720]}
 
 

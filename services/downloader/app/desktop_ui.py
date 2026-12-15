@@ -67,6 +67,25 @@ class DesktopWindow:
 
         self.refresh()
 
+    def raise_window(self) -> None:
+        """Bring the window to the front (a second launch, or the page's icon in the taskbar)."""
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        # Windows only hands the foreground to a process that was just clicked: a short topmost
+        # pulse is the usual way around it.
+        self.root.attributes("-topmost", True)
+        self.root.after(150, self._release_topmost)
+
+    def _release_topmost(self) -> None:
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass  # closed meanwhile
+
     # -- actions ---------------------------------------------------------------------------------
 
     def _auto_enabled(self) -> bool:
@@ -109,6 +128,10 @@ class DesktopWindow:
         return f"yt-dlp {d.installed_ytdlp}. {d.update.detail}"
 
     def refresh(self) -> None:
+        focuser = getattr(self.desktop, "focuser", None)
+        if focuser is not None and focuser.requested.is_set():
+            focuser.requested.clear()
+            self.raise_window()
         jobs = self.desktop.server.active_jobs()
         self.status.set("Funcionando." if jobs == 0 else f"Funcionando. Descargas en curso: {jobs}.")
         self.ytdlp.set(self.describe_update())
@@ -130,6 +153,13 @@ def run_window(desktop) -> None:
         pass
     root = tk.Tk()
     window = DesktopWindow(root, desktop)
-    root.mainloop()
+    focuser = getattr(desktop, "focuser", None)
+    if focuser is not None:
+        focuser.available = True  # from here on a second launch can ask for this window
+    try:
+        root.mainloop()
+    finally:
+        if focuser is not None:
+            focuser.available = False
     if window.restart_requested:
         desktop.restart()

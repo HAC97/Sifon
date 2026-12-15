@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
+from app import destination
 from app.errors import USER_MESSAGES, DownloadFailure, ErrorCode
 
 log = logging.getLogger("videodownloader")
@@ -31,6 +32,15 @@ class Job:
     audio_format: str
     dir: Path
     status: str = "queued"
+    container: str = "mp4"
+    subtitles: str | None = None
+    audio_lang: str | None = None
+    name_template: str = "title_id"
+    gentle: bool = False
+    referer: str | None = None
+    use_browser_cookies: bool = False
+    title: str | None = None  # names the file instead of yt-dlp's title (a bare stream has none)
+    warning: str | None = None  # "INCOMPLETE": the site skipped parts of the stream
     percent: float = 0.0
     speed: float | None = None
     eta: float | None = None
@@ -41,6 +51,7 @@ class Job:
     started_at: float | None = None
     finished_at: float | None = None
     file_path: Path | None = None
+    saved: bool = False  # moved out of temp into the person's folder (nobody else will do it)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     future: Future | None = field(default=None, repr=False)
 
@@ -55,6 +66,9 @@ class Job:
             "speed": self.speed,
             "eta": self.eta,
             "filename": self.filename,
+            "path": str(self.file_path) if self.file_path is not None else None,
+            "saved": self.saved,
+            "warning": self.warning,
             "error_code": self.error_code,
             "error_message": self.error_message,
         }
@@ -73,6 +87,9 @@ class JobManager:
         max_filesize_bytes: int | None = None,
         min_free_disk_bytes: int = 0,
         disk_usage: Callable[[Path], object] = shutil.disk_usage,
+        output_dir: Path | None = None,
+        deliver: Callable[[Path, Path], Path] = destination.move_into,
+        on_finish: Callable[["Job"], object] | None = None,
     ):
         self._base = Path(base_dir)
         self._base.mkdir(parents=True, exist_ok=True)
@@ -84,6 +101,9 @@ class JobManager:
         self._max_filesize = max_filesize_bytes
         self._min_free = min_free_disk_bytes
         self._disk_usage = disk_usage
+        self._output_dir = Path(output_dir) if output_dir is not None else None
+        self._deliver = deliver
+        self._on_finish = on_finish
         self._last_disk_check = 0.0
         self._jobs: dict[str, Job] = {}
         self._undeleted: set[Path] = set()  # folders Windows would not let us delete yet (file in use)
@@ -100,7 +120,21 @@ class JobManager:
     def _free_bytes(self) -> int:
         return self._disk_usage(self._base).free
 
-    def create(self, url: str, mode: str, height: str = "best", audio_format: str = "mp3") -> Job:
+    def create(
+        self,
+        url: str,
+        mode: str,
+        height: str = "best",
+        audio_format: str = "mp3",
+        container: str = "mp4",
+        subtitles: str | None = None,
+        audio_lang: str | None = None,
+        name_template: str = "title_id",
+        gentle: bool = False,
+        referer: str | None = None,
+        use_browser_cookies: bool = False,
+        title: str | None = None,
+    ) -> Job:
         if self._min_free and self._free_bytes() < self._min_free:
             raise DownloadFailure(ErrorCode.DISK_FULL)
         job_id = uuid.uuid4().hex
@@ -110,6 +144,14 @@ class JobManager:
             mode=mode,
             height=height,
             audio_format=audio_format,
+            container=container,
+            subtitles=subtitles,
+            audio_lang=audio_lang,
+            name_template=name_template,
+            gentle=gentle,
+            referer=referer,
+            use_browser_cookies=use_browser_cookies,
+            title=title,
             dir=self._base / job_id,
             created_at=self._clock(),
         )
@@ -144,6 +186,11 @@ class JobManager:
         """Jobs that are queued or running (what a user would lose by closing the app)."""
         with self._lock:
             return sum(1 for job in self._jobs.values() if job.active)
+
+    @property
+    def output_dir(self) -> Path | None:
+        """Folder the finished files are moved to, or None when they stay in temp."""
+        return self._output_dir
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
@@ -226,7 +273,24 @@ class JobManager:
             if job.cancel_event.is_set():  # cancelled while ffmpeg was post-processing
                 self._finish(job, "cancelled", ErrorCode.CANCELLED, USER_MESSAGES[ErrorCode.CANCELLED])
             else:
-                self._finish(job, "done", path=path)
+                self._finish(job, "done", path=self._save(job, path))
+
+    def _save(self, job: Job, path: Path) -> Path:
+        """Move the finished file out of temp when a folder was configured.
+
+        A failure here never costs the download: the file stays in temp and the job reports
+        `saved: false` with its temp path, so the page (or the person) can still take it.
+        """
+        if self._output_dir is None:
+            return path
+        try:
+            target = Path(self._deliver(path, self._output_dir))
+        except OSError as exc:
+            # Type name only: the message would carry the person's folder and user name.
+            log.warning("job %s could not be saved into the output folder (%s)", job.id, type(exc).__name__)
+            return path
+        job.saved = True
+        return target
 
     def _check_limits(self, job: Job, data: dict) -> None:
         """Raise from inside yt-dlp's progress hook to abort the download."""
@@ -258,6 +322,8 @@ class JobManager:
             job.speed = None
             job.eta = None
             job.status = "processing"
+        elif status == "warning":
+            job.warning = data.get("warning")
 
     def _finish(
         self,
@@ -282,6 +348,11 @@ class JobManager:
         self._log(job, status)
         # Status flips last: anyone who sees "done"/"error" also sees a complete record and log line.
         job.status = status
+        if self._on_finish is not None:
+            try:
+                self._on_finish(job)
+            except Exception as exc:  # noqa: BLE001 -- a listener must never break the record
+                log.warning("on_finish listener failed: %s", type(exc).__name__)
 
     def _log(self, job: Job, status: str) -> None:
         if self._log_path is None:

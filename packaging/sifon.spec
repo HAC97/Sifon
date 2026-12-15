@@ -27,6 +27,22 @@ for package in ("curl_cffi", "certifi"):
 # uvicorn picks its loop/protocol implementations at run time.
 hiddenimports += collect_submodules("uvicorn") + ["httptools", "h11", "anyio._backends._asyncio"]
 
+# The app's own window, the tray and the notification: pywebview's edgechromium backend talks to
+# WebView2 through pythonnet/clr_loader (pythonnet ships Python.Runtime.dll) and loads its
+# js/*.js as data; pystray picks its backend at run time; winotify is imported lazily from a
+# worker thread, so PyInstaller cannot see it. Pillow (PIL) comes in through its own hook.
+datas += collect_data_files("webview")
+for package in ("pythonnet", "clr_loader", "pystray", "winotify"):
+    package_datas, package_binaries, package_hidden = collect_all(package)
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hidden
+hiddenimports += [
+    "webview.platforms.edgechromium",
+    "webview.platforms.winforms",
+    "webview.platforms.mshtml",
+]
+
 a = Analysis(
     [str(ROOT / "packaging" / "sifon_entry.py")],
     pathex=[str(SERVICE)],

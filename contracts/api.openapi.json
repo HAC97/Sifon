@@ -1,6 +1,37 @@
 {
   "components": {
     "schemas": {
+      "ActionResponse": {
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "ActionResponse",
+        "type": "object"
+      },
+      "AudioLanguage": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "original": {
+            "default": false,
+            "title": "Original",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "AudioLanguage",
+        "type": "object"
+      },
       "ErrorBody": {
         "properties": {
           "error_code": {
@@ -23,7 +54,10 @@
           "INVALID_URL",
           "UNSUPPORTED_SITE",
           "LOGIN_REQUIRED",
+          "NO_BROWSER_SESSION",
           "GEO_BLOCKED",
+          "RATE_LIMITED",
+          "DRM",
           "FFMPEG_MISSING",
           "NETWORK",
           "BLOCKED_ADDRESS",
@@ -52,6 +86,18 @@
       },
       "HealthResponse": {
         "properties": {
+          "browser_session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Browser whose session can be used, e.g. Zen",
+            "title": "Browser Session"
+          },
           "ffmpeg": {
             "title": "Ffmpeg",
             "type": "boolean"
@@ -95,6 +141,12 @@
             "title": "Ok",
             "type": "boolean"
           },
+          "saves_to_disk": {
+            "default": false,
+            "description": "Finished files are moved to a folder of the user's own",
+            "title": "Saves To Disk",
+            "type": "boolean"
+          },
           "version": {
             "title": "Version",
             "type": "string"
@@ -120,9 +172,28 @@
       },
       "InfoRequest": {
         "properties": {
+          "referer": {
+            "anyOf": [
+              {
+                "pattern": "^https?://[^\\s]{1,2040}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Page the video was found on, sent as Referer",
+            "title": "Referer"
+          },
           "url": {
             "title": "Url",
             "type": "string"
+          },
+          "use_browser_cookies": {
+            "default": false,
+            "description": "Use the cookies of the Zen/Firefox profile (see /api/health browser_session)",
+            "title": "Use Browser Cookies",
+            "type": "boolean"
           }
         },
         "required": [
@@ -133,6 +204,14 @@
       },
       "InfoResponse": {
         "properties": {
+          "audio_languages": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/AudioLanguage"
+            },
+            "title": "Audio Languages",
+            "type": "array"
+          },
           "duration": {
             "anyOf": [
               {
@@ -144,11 +223,37 @@
             ],
             "title": "Duration"
           },
+          "entries": {
+            "default": [],
+            "description": "Videos of a playlist (kind=playlist)",
+            "items": {
+              "$ref": "#/components/schemas/PlaylistEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
           "heights": {
             "items": {
               "type": "integer"
             },
             "title": "Heights",
+            "type": "array"
+          },
+          "kind": {
+            "default": "video",
+            "enum": [
+              "video",
+              "playlist"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "subtitles": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SubtitleTrack"
+            },
+            "title": "Subtitles",
             "type": "array"
           },
           "thumbnail": {
@@ -210,17 +315,38 @@
             "title": "Audio Format",
             "type": "string"
           },
+          "audio_lang": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z]{2,3}([-_][A-Za-z0-9]{1,8}){0,3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Audio track language",
+            "title": "Audio Lang"
+          },
+          "container": {
+            "default": "mp4",
+            "enum": [
+              "mp4",
+              "mkv"
+            ],
+            "title": "Container",
+            "type": "string"
+          },
+          "gentle": {
+            "default": false,
+            "description": "Slower requests, fewer 429 / bot checks",
+            "title": "Gentle",
+            "type": "boolean"
+          },
           "height": {
             "default": "best",
-            "enum": [
-              "360",
-              "480",
-              "720",
-              "1080",
-              "1440",
-              "2160",
-              "best"
-            ],
+            "description": "\"best\" or a pixel height",
+            "pattern": "^(best|[1-9][0-9]{1,3})$",
             "title": "Height",
             "type": "string"
           },
@@ -232,9 +358,66 @@
             "title": "Mode",
             "type": "string"
           },
+          "name_template": {
+            "default": "title_id",
+            "enum": [
+              "title_id",
+              "title",
+              "uploader_title",
+              "date_title"
+            ],
+            "title": "Name Template",
+            "type": "string"
+          },
+          "referer": {
+            "anyOf": [
+              {
+                "pattern": "^https?://[^\\s]{1,2040}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Page the video was found on, sent as Referer",
+            "title": "Referer"
+          },
+          "subtitles": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z]{2,3}([-_][A-Za-z0-9]{1,8}){0,3}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Subtitle language to embed (video)",
+            "title": "Subtitles"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "File name instead of yt-dlp's title",
+            "title": "Title"
+          },
           "url": {
             "title": "Url",
             "type": "string"
+          },
+          "use_browser_cookies": {
+            "default": false,
+            "description": "Use the cookies of the Zen/Firefox profile (see /api/health browser_session)",
+            "title": "Use Browser Cookies",
+            "type": "boolean"
           }
         },
         "required": [
@@ -289,9 +472,27 @@
             ],
             "title": "Filename"
           },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absolute path of the finished file, wherever it is",
+            "title": "Path"
+          },
           "percent": {
             "title": "Percent",
             "type": "number"
+          },
+          "saved": {
+            "default": false,
+            "description": "The file was moved into the output folder (nobody else will)",
+            "title": "Saved",
+            "type": "boolean"
           },
           "speed": {
             "anyOf": [
@@ -315,6 +516,18 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "warning": {
+            "anyOf": [
+              {
+                "const": "INCOMPLETE",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warning"
           }
         },
         "required": [
@@ -322,6 +535,64 @@
           "percent"
         ],
         "title": "JobStatus",
+        "type": "object"
+      },
+      "PlaylistEntry": {
+        "properties": {
+          "duration": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "title"
+        ],
+        "title": "PlaylistEntry",
+        "type": "object"
+      },
+      "SubtitleTrack": {
+        "properties": {
+          "automatic": {
+            "default": false,
+            "title": "Automatic",
+            "type": "boolean"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "SubtitleTrack",
         "type": "object"
       },
       "ValidationError": {
@@ -372,6 +643,25 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/app/focus": {
+      "post": {
+        "description": "Bring the window to the front. `ok: false` when there is no window to show.",
+        "operationId": "focus_window_api_app_focus_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Focus Window"
+      }
+    },
     "/api/health": {
       "get": {
         "operationId": "health_api_health_get",
@@ -388,6 +678,73 @@
           }
         },
         "summary": "Health"
+      }
+    },
+    "/api/history": {
+      "get": {
+        "operationId": "get_history_api_history_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "title": "Response Get History Api History Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get History"
+      },
+      "put": {
+        "operationId": "put_history_api_history_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "title": "Entries",
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "description": "Document too large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put History"
       }
     },
     "/api/info": {
@@ -631,6 +988,159 @@
           }
         },
         "summary": "Job File"
+      }
+    },
+    "/api/jobs/{job_id}/open": {
+      "post": {
+        "description": "Play the finished file with whatever program the system uses for it.",
+        "operationId": "open_file_api_jobs__job_id__open_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Unknown job"
+          },
+          "409": {
+            "description": "Job is not finished or failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Open File"
+      }
+    },
+    "/api/jobs/{job_id}/reveal": {
+      "post": {
+        "description": "Show the finished file in the file manager, selected. No browser involved.",
+        "operationId": "reveal_file_api_jobs__job_id__reveal_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Unknown job"
+          },
+          "409": {
+            "description": "Job is not finished or failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reveal File"
+      }
+    },
+    "/api/prefs": {
+      "get": {
+        "operationId": "get_prefs_api_prefs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Prefs Api Prefs Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Prefs"
+      },
+      "put": {
+        "operationId": "put_prefs_api_prefs_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Prefs",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "413": {
+            "description": "Document too large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Prefs"
       }
     }
   }

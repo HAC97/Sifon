@@ -55,6 +55,25 @@ def test_successful_job_ends_done_with_file(make_manager):
     assert job.snapshot()["error_code"] is None
 
 
+def test_the_manager_tells_a_listener_when_a_job_ends(make_manager):
+    seen = []
+    manager = make_manager(ok_runner, on_finish=lambda job: seen.append((job.status, job.id)))
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+    wait_for(lambda: len(seen) == 1)
+    assert seen == [("done", job.id)]
+
+
+def test_a_broken_listener_never_breaks_the_job(make_manager):
+    def boom(job):
+        raise RuntimeError("listener exploded")
+
+    manager = make_manager(ok_runner, on_finish=boom)
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+    assert job.filename == "out.mp4"
+
+
 def test_download_failure_is_reported_with_its_code(make_manager):
     def runner(job, on_progress):
         raise DownloadFailure(ErrorCode.GEO_BLOCKED)
@@ -206,3 +225,65 @@ def test_crash_log_never_contains_the_url(make_manager, caplog):
     assert "secret.example" not in caplog.text
     assert "token=abc" not in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+# --- where the file goes without a browser --------------------------------------------------------
+
+
+def test_finished_file_is_moved_out_of_temp_into_the_output_folder(make_manager, tmp_path):
+    manager = make_manager(ok_runner, output_dir=tmp_path / "descargas")
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+
+    assert job.file_path == tmp_path / "descargas" / "out.mp4"
+    assert job.file_path.read_bytes() == b"x"
+    assert job.saved is True
+    assert not (job.dir / "out.mp4").exists()
+
+
+def test_snapshot_says_where_the_file_is_and_whether_it_was_saved(make_manager, tmp_path):
+    manager = make_manager(ok_runner, output_dir=tmp_path / "descargas")
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+
+    snap = job.snapshot()
+    assert snap["saved"] is True
+    assert snap["path"] == str(tmp_path / "descargas" / "out.mp4")
+
+
+def test_a_file_that_cannot_be_moved_stays_in_temp_and_says_so(make_manager, tmp_path):
+    blocked = tmp_path / "bloqueada"
+    blocked.write_bytes(b"")  # a file where the folder should go: the move cannot happen
+    manager = make_manager(ok_runner, output_dir=blocked)
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+
+    snap = job.snapshot()
+    assert snap["saved"] is False
+    assert snap["path"] == str(job.dir / "out.mp4")
+    assert (job.dir / "out.mp4").read_bytes() == b"x"
+
+
+def test_the_saved_copy_survives_the_ttl_cleanup(make_manager, tmp_path):
+    clock = Clock()
+    manager = make_manager(ok_runner, output_dir=tmp_path / "descargas", ttl_seconds=100, clock=clock)
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+
+    clock.t += 101
+    assert manager.cleanup() == 1
+    assert not job.dir.exists()
+    assert job.file_path.read_bytes() == b"x"
+
+
+def test_discarding_a_saved_job_leaves_the_person_s_file_alone(make_manager, tmp_path):
+    manager = make_manager(ok_runner, output_dir=tmp_path / "descargas")
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+
+    manager.cancel(job.id)
+
+    assert manager.get(job.id) is None
+    assert not job.dir.exists()
+    assert job.file_path.read_bytes() == b"x"
+

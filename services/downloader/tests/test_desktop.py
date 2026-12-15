@@ -99,7 +99,7 @@ def quiet_factory(tmp_path):
     def factory():
         manager = JobManager(tmp_path / "jobs", lambda job, cb: job.dir)
         managers.append(manager)
-        return create_app(manager=manager, info_fetcher=lambda u: {}, url_validator=lambda u: u, serve_web=True)
+        return create_app(manager=manager, info_fetcher=lambda u, **_: {}, url_validator=lambda u: u, serve_web=True)
 
     yield factory
     for manager in managers:
@@ -136,7 +136,7 @@ def test_active_jobs_counts_running_downloads(tmp_path):
     release = threading.Event()
     manager = JobManager(tmp_path / "jobs", lambda job, cb: (release.wait(5), job.dir)[1])
     server = desktop.ServerThread(
-        lambda: create_app(manager=manager, info_fetcher=lambda u: {}, url_validator=lambda u: u, serve_web=False),
+        lambda: create_app(manager=manager, info_fetcher=lambda u, **_: {}, url_validator=lambda u: u, serve_web=False),
         free_port(),
     )
     server.start()
@@ -269,3 +269,50 @@ def test_a_busy_explicit_port_is_refused_with_a_message_and_exit_code_2(tmp_path
         proc = start_program(tmp_path, busy)
         out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 2 and str(busy) in out
+
+
+# --- second launch: bring the running window to the front ----------------------------------------
+
+
+def test_a_second_launch_focuses_the_running_window_and_opens_no_browser():
+    opened = []
+    desktop.focus_running(8123, open_browser=opened.append, request=lambda port: True)
+    assert opened == []
+
+
+def test_without_a_window_to_show_the_page_is_opened_as_before():
+    opened = []
+    desktop.focus_running(8123, open_browser=opened.append, request=lambda port: False)
+    assert opened == ["http://127.0.0.1:8123"]
+
+
+def test_request_focus_asks_the_running_server_on_loopback(tmp_path, monkeypatch):
+    # The server sets proxy variables for its children; talking to ourselves must ignore them.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    shown = []
+    manager = JobManager(tmp_path / "jobs", lambda job, cb: job.dir)
+
+    def focuser():
+        shown.append(1)
+        return True
+
+    def factory():
+        return create_app(
+            manager=manager, info_fetcher=lambda u, **_: {}, url_validator=lambda u: u,
+            serve_web=False, focuser=focuser,
+        )
+    port = free_port()
+    server = desktop.ServerThread(factory, port)
+    server.start()
+    try:
+        assert server.wait_ready(15)
+        assert desktop.request_focus(port) is True
+        assert shown == [1]
+    finally:
+        server.stop()
+        manager.shutdown()
+
+
+def test_request_focus_is_false_when_nothing_answers():
+    assert desktop.request_focus(free_port(), timeout=0.3) is False
+

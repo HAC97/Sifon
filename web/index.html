@@ -39,6 +39,16 @@
     </form>
 
     <p id="error" class="error" role="alert" hidden></p>
+    <button id="with-session" class="btn ghost small session-retry" type="button" hidden>Probar con mi sesión de <span class="session-name">Zen</span></button>
+
+    <section id="sources" class="card" aria-labelledby="sources-title" hidden>
+      <div class="meta">
+        <h2 id="sources-title" tabindex="-1">¿Qué querés bajar?</h2>
+        <p id="sources-page"></p>
+      </div>
+      <ul id="source-list" class="entries" aria-label="Videos encontrados en la página"></ul>
+      <button id="use-source" class="btn primary wide" type="button">Buscar</button>
+    </section>
 
     <section id="card" class="card" aria-label="Video encontrado" hidden>
       <img id="thumb" class="thumb" alt="" referrerpolicy="no-referrer" hidden>
@@ -47,15 +57,31 @@
         <p id="byline"></p>
       </div>
 
+      <div id="playlist" class="playlist" hidden>
+        <div class="playlist-head">
+          <p id="playlist-count"></p>
+          <button id="select-all" class="btn ghost small" type="button">Ninguno</button>
+        </div>
+        <ul id="entries" class="entries" aria-label="Videos de la lista"></ul>
+      </div>
+
       <div class="opts">
         <div class="seg" role="radiogroup" aria-label="Tipo de descarga">
           <label><input type="radio" name="mode" value="video" checked><span>Video</span></label>
           <label><input type="radio" name="mode" value="audio"><span>Solo audio</span></label>
         </div>
 
-        <label id="video-opt" class="field">Calidad
-          <select id="height"></select>
-        </label>
+        <div id="video-opt" class="fields">
+          <label class="field">Calidad
+            <select id="height"></select>
+          </label>
+          <label class="field">Archivo
+            <select id="container">
+              <option value="mp4">MP4 (se abre en todos lados)</option>
+              <option value="mkv">MKV (la mejor calidad)</option>
+            </select>
+          </label>
+        </div>
         <label id="audio-opt" class="field" hidden>Formato
           <select id="audio-format">
             <option value="mp3">MP3</option>
@@ -65,21 +91,108 @@
         </label>
       </div>
 
-      <button id="download" class="btn primary wide" type="button">Descargar</button>
+      <details id="more" class="more">
+        <summary>Más opciones</summary>
+        <div class="more-body">
+          <label id="subs-opt" class="field" hidden>Subtítulos
+            <select id="subtitles"></select>
+          </label>
+          <label id="lang-opt" class="field" hidden>Idioma del audio
+            <select id="audio-lang"></select>
+          </label>
+          <label class="field">Nombre del archivo
+            <select id="name-template">
+              <option value="title_id">Título [id]</option>
+              <option value="title">Título</option>
+              <option value="uploader_title">Autor - Título</option>
+              <option value="date_title">Fecha Título</option>
+            </select>
+          </label>
+          <label class="check"><input id="gentle" type="checkbox"> Modo suave: más lento, pero el sitio bloquea menos</label>
+          <label id="session-opt" class="check" hidden><input id="use-session" type="checkbox"> Usar mi sesión de <span class="session-name">Zen</span> en este sitio</label>
+        </div>
+      </details>
 
-      <div id="progress" class="run" hidden>
+      <button id="download" class="btn primary wide" type="button">Descargar</button>
+    </section>
+
+    <section id="downloads" class="downloads" aria-labelledby="downloads-title" hidden>
+      <div class="downloads-head">
+        <h2 id="downloads-title">Descargas</h2>
+        <label class="check"><input id="notify" type="checkbox"> Avisarme cuando terminen</label>
+      </div>
+      <ul id="jobs" class="jobs"></ul>
+    </section>
+
+    <p id="announce" class="sr-only" role="status"></p>
+
+    <template id="job-template">
+      <li class="job">
+        <div class="job-meta">
+          <p class="job-title"></p>
+          <p class="job-sub"></p>
+        </div>
         <div class="readout">
-          <div class="pct" aria-hidden="true"><span id="pct">0</span><small>%</small></div>
+          <div class="pct" aria-hidden="true"><span class="pct-num">0</span><small>%</small></div>
           <div class="state">
-            <p id="status" class="status" role="status"></p>
-            <p id="detail" class="detail" aria-hidden="true"></p>
+            <p class="status"></p>
+            <p class="detail" aria-hidden="true"></p>
           </div>
         </div>
-        <progress id="bar" max="100" value="0" aria-label="Progreso de la descarga"></progress>
-        <button id="cancel" class="btn ghost" type="button" hidden>Cancelar descarga</button>
-        <button id="again" class="btn ghost" type="button" hidden>Descargar otra vez</button>
+        <progress class="bar" max="100" value="0" aria-label="Progreso de la descarga"></progress>
+        <div class="job-actions">
+          <button class="btn ghost cancel" type="button">Cancelar</button>
+          <button class="btn ghost retry" type="button" hidden>Reintentar</button>
+          <button class="btn ghost again" type="button" hidden>Guardar otra vez</button>
+          <button class="btn ghost reveal" type="button" hidden>Abrir carpeta</button>
+          <button class="btn ghost remove" type="button" hidden>Quitar</button>
+        </div>
+      </li>
+    </template>
+
+    <section class="history" aria-labelledby="history-title">
+      <div class="downloads-head">
+        <h2 id="history-title">Historial</h2>
+        <label class="check"><input id="history-on" type="checkbox"> Guardar historial</label>
+      </div>
+      <div id="history-body" hidden>
+        <div class="history-tools">
+          <label class="field">Olvidar después de
+            <select id="history-days">
+              <option value="7">7 días</option>
+              <option value="30" selected>30 días</option>
+              <option value="90">90 días</option>
+            </select>
+          </label>
+          <button id="history-clear" class="btn ghost small" type="button">Borrar historial</button>
+        </div>
+        <p class="hint">Queda en los datos de sifón, en tu equipo. Al desmarcar la casilla se borra.</p>
+        <p id="history-empty" class="hint">Todavía no hay descargas guardadas.</p>
+        <ul id="history-list" class="jobs"></ul>
       </div>
     </section>
+
+    <template id="history-template">
+      <li class="history-item">
+        <div class="job-meta">
+          <a class="job-title history-link" target="_blank" rel="noopener noreferrer"></a>
+          <p class="job-sub"></p>
+        </div>
+        <div class="job-actions">
+          <button class="btn ghost redo" type="button">Bajar de nuevo</button>
+          <button class="btn ghost forget" type="button">Borrar</button>
+        </div>
+      </li>
+    </template>
+
+    <details class="more send">
+      <summary>Mandar videos desde otras páginas</summary>
+      <div class="more-body">
+        <p class="hint">Arrastrá este botón a la barra de favoritos. En la página de un video, <strong>dale play</strong> y tocalo: sifón se abre con esa página y con los videos que encontró en ella para que elijas.</p>
+        <a id="bookmarklet" class="btn ghost small" href="#">Bajar con sifón</a>
+        <p id="bookmarklet-hint" class="hint" hidden>No se toca acá: arrastralo a la barra de favoritos.</p>
+      </div>
+    </details>
 
     <footer class="foot">Bajá solo lo que tengas derecho a bajar y respetá los términos de cada sitio.</footer>
   </main>

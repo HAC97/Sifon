@@ -24,7 +24,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable
 
-from app import __version__, paths
+from app import __version__, app_window, paths
 from app.ytdlp_update import UpdateResult, auto_update_enabled, install_update, update_if_due, write_prefs
 
 log = logging.getLogger("videodownloader")
@@ -80,6 +80,28 @@ def fetch_health(port: int, timeout: float = 2.0) -> dict | None:
 
 def instance_path(data_dir: Path) -> Path:
     return data_dir / INSTANCE_FILE
+
+
+def request_focus(port: int, timeout: float = 2.0) -> bool:
+    """Ask the running sifon to bring its window to the front. False when it has none to show."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/app/focus", data=b"", method="POST")
+    try:
+        with _DIRECT.open(request, timeout=timeout) as response:
+            body = json.loads(response.read())
+    except (OSError, ValueError):
+        return False
+    return isinstance(body, dict) and body.get("ok") is True
+
+
+def focus_running(
+    port: int,
+    open_browser: Callable[[str], object] = webbrowser.open,
+    request: Callable[[int], bool] = request_focus,
+) -> None:
+    """Second launch: bring the running window to the front, and only when it has none to show
+    (a headless run, or an older sifon) open the page in the browser as before."""
+    if not request(port):
+        open_browser(f"http://127.0.0.1:{port}")
 
 
 def write_instance(data_dir: Path, port: int) -> None:
@@ -203,13 +225,40 @@ class ServerThread:
 # --- the application object (window-independent) -----------------------------------------------
 
 
+class WindowFocus:
+    """How the server asks the window to come to the front (a second launch, or the taskbar).
+
+    The request arrives on the server's thread and Tk belongs to the main one, so this only raises
+    a flag; the window's refresh loop, already running every REFRESH_MS, does the Tk work.
+    """
+
+    def __init__(self) -> None:
+        self.requested = threading.Event()
+        self.available = False  # set while a window exists to be shown
+
+    def __call__(self) -> bool:
+        if not self.available:
+            return False
+        self.requested.set()
+        return True
+
+
 class Desktop:
-    def __init__(self, data_dir: Path, port: int, server: ServerThread, installed_ytdlp: str, argv: list[str] | None = None):
+    def __init__(
+        self,
+        data_dir: Path,
+        port: int,
+        server: ServerThread,
+        installed_ytdlp: str,
+        argv: list[str] | None = None,
+        focuser: WindowFocus | None = None,
+    ):
         self.argv = list(argv or [])
         self.data_dir = data_dir
         self.port = port
         self.server = server
         self.installed_ytdlp = installed_ytdlp
+        self.focuser = focuser
         self.update: UpdateResult | None = None
         self.checking = False
         self._lock = threading.Lock()
@@ -296,8 +345,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="sifon", description="sifón: descargador local de video y audio")
     parser.add_argument("--no-window", action="store_true", help="sin ventana de control (se cierra con Ctrl+C)")
     parser.add_argument("--no-browser", action="store_true", help="no abrir el navegador")
+    parser.add_argument("--browser", action="store_true", help="abrir la página en el navegador en vez de la ventana de sifón")
     parser.add_argument("--port", type=port_number, default=0, help="puerto fijo (por defecto el primero libre desde 8000)")
     return parser.parse_args(argv)
+
+
+def choose_window(browser_only: bool, available: Callable[[], bool] = app_window.available) -> Callable | None:
+    """The function that shows sifón's own window, or None when the browser path is the one.
+
+    The browser path is the fallback: `--browser`, or a machine without the WebView2 runtime.
+    """
+    if browser_only or not available():
+        log.info("opening the page in the browser (browser flag or no WebView2 runtime)")
+        return None
+    return app_window.show
 
 
 def _stop_on_break_signal() -> None:
@@ -326,11 +387,15 @@ def main(argv: list[str] | None = None, app_factory: Callable | None = None) -> 
         running = wait_for_running(data_dir)
         log.info("sifon is already running on port %s", running)
         if running is not None and not args.no_browser:
-            webbrowser.open(f"http://127.0.0.1:{running}")
+            focus_running(running)
         return 0 if running is not None else 1
 
+    focus = WindowFocus()
     if app_factory is None:
-        from app.main import server_app as app_factory  # imported late: yt-dlp overlay must come first
+        from app.main import server_app
+
+        def app_factory():
+            return server_app(focuser=focus)
     if args.port:
         if not port_is_free(args.port):
             print(f"El puerto {args.port} está ocupado.", file=sys.stderr)
@@ -350,13 +415,17 @@ def main(argv: list[str] | None = None, app_factory: Callable | None = None) -> 
 
     import yt_dlp.version
 
-    desktop = Desktop(data_dir, port, server, yt_dlp.version.__version__, argv=sys.argv[1:] if argv is None else argv)
+    desktop = Desktop(
+        data_dir, port, server, yt_dlp.version.__version__,
+        argv=sys.argv[1:] if argv is None else argv, focuser=focus,
+    )
     log.info("sifon %s ready on %s (yt-dlp %s)", __version__, desktop.url, desktop.installed_ytdlp)
     if sys.stdout is not None:
         print(f"sifón {__version__} escucha en {desktop.url}", flush=True)
     if paths.is_frozen() or os.environ.get("SIFON_ENABLE_OVERLAY"):
         desktop.check_in_background()
-    if not args.no_browser:
+    shower = None if args.no_window else choose_window(args.browser)
+    if not args.no_browser and shower is None:
         desktop.open_browser()
 
     _stop_on_break_signal()
@@ -367,6 +436,8 @@ def main(argv: list[str] | None = None, app_factory: Callable | None = None) -> 
             while server._thread.is_alive() and not stop.exists():
                 time.sleep(0.3)
             stop.unlink(missing_ok=True)
+        elif shower is not None:
+            shower(desktop)  # blocks until the window is closed
         else:
             from app.desktop_ui import run_window
 

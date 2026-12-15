@@ -10,8 +10,13 @@ from app.main import WEB_DIR, create_app
 # these must survive or both sides are updated together.
 REQUIRED_IDS = {
     "url-form", "url", "paste", "fetch", "clear", "error", "card", "thumb", "title", "byline",
-    "height", "audio-format", "video-opt", "audio-opt", "download", "progress",
-    "pct", "status", "detail", "bar", "again",
+    "height", "container", "audio-format", "video-opt", "audio-opt", "download",
+    "downloads", "jobs", "job-template", "notify", "announce",
+    "playlist", "playlist-count", "select-all", "entries", "more", "subs-opt", "subtitles", "lang-opt",
+    "audio-lang", "name-template", "gentle", "history-on", "history-body", "history-days", "history-clear",
+    "history-empty", "history-list", "history-template", "bookmarklet", "bookmarklet-hint",
+    "with-session", "sources", "sources-title", "sources-page", "source-list", "use-source", "session-opt",
+    "use-session",
 }
 
 
@@ -63,7 +68,7 @@ def test_page_keeps_the_ids_other_code_depends_on():
 def test_mode_radios_and_status_region_stay_accessible():
     page = html()
     assert 'name="mode" value="video"' in page and 'name="mode" value="audio"' in page
-    assert re.search(r'id="status"[^>]*role="status"', page)
+    assert re.search(r'id="announce"[^>]*role="status"', page)
     assert re.search(r'<progress[^>]*aria-label="[^"]+"', page)
     assert re.search(r'id="error"[^>]*role="alert"', page)
 
@@ -130,3 +135,46 @@ def test_forced_colors_keeps_the_focus_and_the_selected_option_visible():
 
 def test_title_can_receive_focus_so_the_result_is_announced():
     assert '<h2 id="title" tabindex="-1">' in html()
+
+
+# --- the file the server already saved ------------------------------------------------------------
+
+
+def test_a_file_the_server_saved_is_not_downloaded_again_by_the_browser():
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert "if (!job.saved) triggerDownload(jobId);" in js
+
+
+def test_a_saved_file_can_be_shown_in_the_file_manager_from_the_page():
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert 'class="btn ghost reveal"' in html()
+    assert '`.reveal`' in js or 'part("reveal")' in js
+    assert "/reveal`" in js, "the page must call POST /api/jobs/{id}/reveal"
+
+
+# --- preferences and history outside one browser ---------------------------------------------------
+
+
+def test_preferences_and_history_are_also_kept_by_the_server():
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert 'putJson("/api/prefs"' in js
+    assert 'putJson("/api/history"' in js
+    assert "await syncState();" in js, "the page must read the server's copy before painting"
+
+
+def test_the_notify_checkbox_is_filled_after_the_server_copy_arrives():
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert "function applyNotifyPref()" in js
+    assert js.count('$("notify").checked = loadPrefs().notify === true') == 1
+    init = js.split("async function init()", 1)[1]
+    assert init.index("await syncState();") < init.index("applyNotifyPref();")
+
+
+def test_notices_are_raised_by_the_server_and_not_by_the_page():
+    js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    assert "new Notification" not in js, "the server raises the Windows toast"
+    assert "Notification.requestPermission" not in js, "no browser permission to ask for"
+    assert "function notifyEnabled()" not in js
+    # The checkbox only records the wish: the server reads it from /api/prefs when a job ends.
+    assert 'savePrefs({ notify: $("notify").checked })' in js
+

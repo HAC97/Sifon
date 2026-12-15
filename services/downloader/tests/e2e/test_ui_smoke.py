@@ -1,3 +1,4 @@
+import contextlib
 import socket
 import threading
 import time
@@ -16,14 +17,48 @@ sync_api = pytest.importorskip("playwright.sync_api")
 TITLE = "<b>Hola</b> & más 😀"
 
 
-def fake_info(url):
+PLAYLIST = [
+    {"url": "https://example.com/p1", "title": "Primero", "duration": 61},
+    {"url": "https://example.com/p2", "title": "Segundo", "duration": None},
+    {"url": "https://example.com/p3", "title": "Tercero", "duration": 5},
+]
+HANGING_PLAYLIST = [{"url": f"https://hang.example/h{i}", "title": f"Largo {i}", "duration": 1} for i in (1, 2)]
+
+
+INFO_SEEN: list[dict] = []  # referer / session asked for by every search
+
+
+def fake_info(url, referer=None, use_browser_cookies=False):
+    INFO_SEEN.append({"url": url, "referer": referer, "use_browser_cookies": use_browser_cookies})
     if "bad" in url:
         raise DownloadFailure(ErrorCode.UNSUPPORTED_SITE)
-    return {"title": TITLE, "thumbnail": None, "duration": 125, "uploader": "Canal", "heights": [1080, 720]}
+    if "members" in url and not use_browser_cookies:
+        raise DownloadFailure(ErrorCode.LOGIN_REQUIRED)
+    last = url.rsplit("/", 1)[-1]
+    if last in ("list", "hanglist"):
+        entries = PLAYLIST if last == "list" else HANGING_PLAYLIST
+        return {"kind": "playlist", "title": "Mi lista", "thumbnail": None, "uploader": "Canal", "heights": [],
+                "entries": entries}
+    info = {"title": TITLE, "thumbnail": None, "duration": 125, "uploader": "Canal",
+            "heights": {"small": [480, 360], "tiny": [240, 144]}.get(last, [1080, 720])}
+    if last == "multi":
+        info["subtitles"] = [{"code": "es", "name": "Spanish"}, {"code": "en", "name": "English", "automatic": True}]
+        info["audio_languages"] = [{"code": "en", "original": True}, {"code": "es"}]
+    return info
+
+
+JOBS_SEEN: list[dict] = []  # options of every job the fake runner started
+SESSIONS_SEEN: list[dict] = []  # how each job presented itself: referer, title, browser session
+ATTEMPTS: dict[str, int] = {}
 
 
 def fake_runner(job, on_progress):
-    if "fail" in job.url:
+    JOBS_SEEN.append({"url": job.url, "height": job.height, "subtitles": job.subtitles,
+                      "audio_lang": job.audio_lang, "name_template": job.name_template, "gentle": job.gentle})
+    SESSIONS_SEEN.append({"url": job.url, "referer": job.referer, "title": job.title,
+                          "use_browser_cookies": job.use_browser_cookies})
+    ATTEMPTS[job.url] = ATTEMPTS.get(job.url, 0) + 1
+    if "fail" in job.url or ("flaky" in job.url and ATTEMPTS[job.url] == 1):
         raise DownloadFailure(ErrorCode.NETWORK)
     on_progress({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100, "speed": 1000.0, "eta": 1})
     if "hang" in job.url:  # runs until cancelled: the progress hook raises CANCELLED
@@ -32,15 +67,23 @@ def fake_runner(job, on_progress):
             on_progress({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100})
         raise DownloadFailure(ErrorCode.NETWORK)
     time.sleep(0.5)
-    path = job.dir / ("clip.mp3" if job.mode == "audio" else "clip.mp4")
+    if "partial" in job.url:
+        on_progress({"status": "warning", "warning": "INCOMPLETE"})
+    ext = "mp3" if job.mode == "audio" else job.container
+    path = job.dir / f"clip.{ext}"
     path.write_bytes(b"data")
     return path
 
 
-@pytest.fixture
-def server(tmp_path):
-    manager = JobManager(tmp_path / "jobs", fake_runner)
-    app = create_app(manager=manager, info_fetcher=fake_info, url_validator=lambda u: u)
+@contextlib.contextmanager
+def running_server(tmp_path, app_options=None, **manager_options):
+    JOBS_SEEN.clear()
+    SESSIONS_SEEN.clear()
+    INFO_SEEN.clear()
+    ATTEMPTS.clear()
+    manager = JobManager(tmp_path / "jobs", fake_runner, **manager_options)
+    app = create_app(manager=manager, info_fetcher=fake_info, url_validator=lambda u: u,
+                     **{"profile_finder": lambda: None, **(app_options or {})})
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -51,9 +94,18 @@ def server(tmp_path):
     while not srv.started and time.time() < deadline:
         time.sleep(0.05)
     assert srv.started, "uvicorn did not start"
-    yield f"http://127.0.0.1:{port}"
-    srv.should_exit = True
-    thread.join(5)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        srv.should_exit = True
+        thread.join(5)
+        manager.shutdown()
+
+
+@pytest.fixture
+def server(tmp_path):
+    with running_server(tmp_path) as url:
+        yield url
 
 
 @pytest.fixture
@@ -64,6 +116,9 @@ def page():
         context.set_default_timeout(10000)  # a missing element fails in 10 s, not 30
         yield context.new_page()
         browser.close()
+
+
+JOB = ".job:first-child"  # the list shows the newest download first
 
 
 @pytest.mark.parametrize("mode, ext", [("video", "mp4"), ("audio", "mp3")])
@@ -80,13 +135,24 @@ def test_paste_url_choose_mode_and_get_the_file(server, page, mode, ext):
     if mode == "audio":
         page.check('input[value="audio"]')
         assert page.is_visible("#audio-format")
-        assert not page.is_visible("#height")
+        assert not page.is_visible("#height") and not page.is_visible("#container")
 
     with page.expect_download(timeout=10000) as download:
         page.click("#download")
     assert download.value.suggested_filename == f"clip.{ext}"
     assert Path(download.value.path()).read_bytes() == b"data"
-    assert "Listo" in page.inner_text("#status")
+    assert "Listo" in page.inner_text(f"{JOB} .status")
+    assert page.inner_text(f"{JOB} .job-title") == TITLE
+    assert page.locator(f"{JOB} .job-title b").count() == 0
+
+
+def test_mkv_choice_reaches_the_server_and_names_the_file(server, page):
+    search(page, server)
+    page.select_option("#container", "mkv")
+    with page.expect_download(timeout=10000) as download:
+        page.click("#download")
+    assert download.value.suggested_filename == "clip.mkv"
+    assert "MKV" in page.inner_text(f"{JOB} .job-sub")
 
 
 def test_unsupported_site_error_is_shown(server, page):
@@ -107,15 +173,16 @@ def search(page, server, url="https://example.com/v"):
 
 def test_finished_job_counts_to_100_and_offers_the_file_again(server, page):
     search(page, server)
-    assert not page.is_visible("#again")
+    assert not page.is_visible("#downloads")
     with page.expect_download(timeout=10000):
         page.click("#download")
-    page.wait_for_selector("#again:not([hidden])")
-    page.wait_for_function("document.getElementById('pct').textContent === '100'")
-    assert "Listo: clip.mp4" in page.inner_text("#status")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+    page.wait_for_function("document.querySelector('.job .pct-num').textContent === '100'")
+    assert "Listo: clip.mp4" in page.inner_text(f"{JOB} .status")
+    assert not page.is_visible(f"{JOB} .cancel")
 
     with page.expect_download(timeout=10000) as again:
-        page.click("#again")
+        page.click(f"{JOB} .again")
     assert again.value.suggested_filename == "clip.mp4"
     assert Path(again.value.path()).read_bytes() == b"data"
 
@@ -127,7 +194,7 @@ def test_busy_state_lasts_only_while_a_job_runs(server, page):
         page.click("#download")
         assert page.evaluate("document.body.classList.contains('busy')")
     page.wait_for_function("!document.body.classList.contains('busy')")
-    assert page.is_enabled("#download") and page.is_enabled("#paste")
+    assert page.is_enabled("#download") and page.is_enabled("#clear")
 
 
 def test_paste_button_reads_the_clipboard_and_searches(server, page):
@@ -242,69 +309,199 @@ def test_clear_button_returns_to_the_search_screen_in_default_mode(server, page)
     assert page.input_value("#audio-format") == "mp3"  # the audio format is back to its default too
 
 
-def test_clear_button_after_a_finished_download_resets_the_progress(server, page):
-    search(page, server)
+def test_two_downloads_run_side_by_side_while_the_page_stays_free(server, page):
+    search(page, server, "https://hang.example/v")
+    page.click("#download")
+    page.wait_for_selector(f"{JOB} .cancel:not([hidden])")
+    # The first download keeps running and the page is already free for the next video.
+    assert page.is_enabled("#download") and page.is_enabled("#clear")
+
+    page.click("#clear")
+    assert page.is_visible("#downloads")  # starting over does not touch the list
+    search_another(page)
     with page.expect_download(timeout=10000):
         page.click("#download")
-    page.wait_for_selector("#again:not([hidden])")
+    page.wait_for_selector(".job:nth-child(1) .again:not([hidden])")
 
-    page.click("#clear")
-    assert not page.is_visible("#progress") and not page.is_visible("#again")
+    assert page.locator(".job").count() == 2
+    first = ".job:nth-child(2)"
+    assert page.is_visible(f"{first} .cancel")  # still running underneath the finished one
+    assert "Descargando" in page.inner_text(f"{first} .status")
+    assert page.evaluate("document.body.classList.contains('busy')")
 
-    search_another(page)
-    assert not page.is_visible("#progress")
-    assert page.inner_text("#pct") == "0"
-    assert page.is_enabled("#download")
+    page.click(f"{first} .cancel")
+    page.wait_for_function(
+        "document.querySelector('.job:nth-child(2) .status').textContent.includes('cancelada')"
+    )
+    page.wait_for_function("!document.body.classList.contains('busy')")
 
 
-def test_clear_button_is_disabled_while_a_download_runs_and_comes_back_after(server, page):
-    search(page, server)
-    assert page.is_enabled("#clear")
+def test_each_cancel_button_names_its_download(server, page):
+    search(page, server, "https://hang.example/v")
     page.click("#download")
-    page.wait_for_selector("#progress:not([hidden])")
-    assert page.is_disabled("#clear")
-    assert "termine" in page.get_attribute("#clear", "title")  # the tooltip says why
-
-    # A real mouse click on the disabled button does nothing: the video stays, the link stays fixed.
-    box = page.locator("#clear").bounding_box()
-    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-    assert page.is_visible("#card")
-    assert page.eval_on_selector("#url", "e => e.readOnly")
-    assert page.input_value("#url") == "https://example.com/v"
-
-    page.wait_for_selector("#again:not([hidden])")
-    page.wait_for_function("!document.getElementById('clear').disabled")
-    assert "termine" not in page.get_attribute("#clear", "title")
+    page.wait_for_selector(f"{JOB} .cancel:not([hidden])")
+    assert page.get_attribute(f"{JOB} .cancel", "aria-label") == f"Cancelar la descarga de {TITLE}"
+    assert TITLE in page.inner_text("#announce")
+    page.click(f"{JOB} .cancel")
+    page.wait_for_selector(f"{JOB} .remove:not([hidden])")
 
 
-def test_clear_button_comes_back_when_a_download_fails(server, page):
-    page.goto(server)
-    page.fill("#url", "https://fail.example/v")
-    page.click("#fetch")
-    page.wait_for_selector("#card:not([hidden])")
+def test_a_failed_download_stays_in_its_card_and_can_be_removed(server, page):
+    search(page, server, "https://fail.example/v")
     page.click("#download")
-    page.wait_for_selector("#error:not([hidden])")
+    page.wait_for_selector(f"{JOB}.failed")
+    assert page.inner_text(f"{JOB} .status").startswith("Falló la conexión con el sitio")
+    assert not page.is_visible("#error")  # the error belongs to that download, not to the page
+    assert not page.is_visible(f"{JOB} .again")
+    assert page.is_visible(f"{JOB} .retry")
     assert page.is_visible("#card") and page.is_enabled("#clear")
 
-    page.click("#clear")
-    assert not page.is_visible("#card") and not page.is_visible("#error")
-    assert page.input_value("#url") == ""
+    page.click(f"{JOB} .remove")
+    assert page.locator(".job").count() == 0
+    assert not page.is_visible("#downloads")
 
 
-def test_cancel_button_stops_a_running_download_and_frees_the_page(server, page):
-    page.goto(server)
-    page.fill("#url", "https://hang.example/v")
-    page.click("#fetch")
-    page.wait_for_selector("#card:not([hidden])")
-    assert not page.is_visible("#cancel")
+def test_cancel_button_stops_a_running_download(server, page):
+    search(page, server, "https://hang.example/v")
     page.click("#download")
-    page.wait_for_selector("#cancel:not([hidden])")
-    page.click("#cancel")
-    page.wait_for_function("document.getElementById('status').textContent.includes('cancelada')")
-    assert not page.is_visible("#cancel")
+    page.wait_for_selector(f"{JOB} .cancel:not([hidden])")
+    page.click(f"{JOB} .cancel")
+    page.wait_for_function("document.querySelector('.job .status').textContent.includes('cancelada')")
+    assert not page.is_visible(f"{JOB} .cancel")
+    assert not page.is_visible(f"{JOB} .again")  # there is no file to offer again
+    assert page.is_visible(f"{JOB} .remove") and page.is_visible(f"{JOB} .retry")
     assert not page.is_visible("#error")
-    assert page.is_enabled("#download") and page.is_enabled("#clear")
-    assert not page.is_visible("#again")  # there is no file to offer again
+
+
+# --- remembered choices -------------------------------------------------------------------------
+
+
+def download_and_wait(page):
+    with page.expect_download(timeout=10000):
+        page.click("#download")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+
+
+def test_video_choices_are_preselected_for_the_next_video(server, page):
+    search(page, server)
+    assert page.input_value("#height") == "best" and page.input_value("#container") == "mp4"
+    page.select_option("#height", "720")
+    page.select_option("#container", "mkv")
+    download_and_wait(page)
+
+    page.click("#clear")
+    search_another(page)
+    assert page.input_value("#height") == "720"
+    assert page.input_value("#container") == "mkv"
+
+
+def test_a_lower_quality_video_does_not_overwrite_the_preferred_one(server, page):
+    search(page, server)
+    page.select_option("#height", "720")
+    download_and_wait(page)
+
+    page.click("#clear")
+    search_another(page, "https://example.com/small")  # only 480p and 360p
+    assert page.input_value("#height") == "480"  # the closest below 720
+    download_and_wait(page)  # left as it was picked
+
+    page.click("#clear")
+    search_another(page)
+    assert page.input_value("#height") == "720"
+
+    # Old or small videos only have 144p and 240p: those work too, picked below the preference.
+    page.click("#clear")
+    search_another(page, "https://example.com/tiny")
+    assert page.input_value("#height") == "240"
+    download_and_wait(page)
+    assert JOBS_SEEN[-1]["height"] == "240"
+
+
+def test_audio_is_remembered_per_site(server, page):
+    search(page, server)
+    page.check('input[value="audio"]')
+    page.select_option("#audio-format", "opus")
+    download_and_wait(page)
+
+    page.click("#clear")
+    search_another(page, "https://www.example.com/other")  # same site, with www
+    assert page.is_checked('input[value="audio"]')
+    assert page.input_value("#audio-format") == "opus"
+    assert not page.is_visible("#height")
+
+    page.click("#clear")
+    search_another(page, "https://another.example/v")
+    assert page.is_checked('input[value="video"]')
+
+
+def test_choices_are_not_remembered_without_a_download(server, page):
+    search(page, server)
+    page.select_option("#height", "720")
+    page.check('input[value="audio"]')
+    page.click("#clear")
+    search_another(page)
+    assert page.is_checked('input[value="video"]')
+    assert page.input_value("#height") == "best"
+
+
+def test_broken_saved_preferences_fall_back_to_the_defaults(server, page):
+    page.goto(server)
+    page.evaluate("localStorage.setItem('sifon.prefs', '{not json')")
+    search(page, server)
+    assert page.is_checked('input[value="video"]') and page.input_value("#height") == "best"
+    page.evaluate("localStorage.setItem('sifon.prefs', JSON.stringify({sites: 5, height: 'x', container: 'avi'}))")
+    search(page, server)
+    assert page.input_value("#height") == "best" and page.input_value("#container") == "mp4"
+
+
+# --- notification when a download ends ------------------------------------------------------------
+
+# Records notifications instead of showing them, and makes the page look unfocused (the person
+# went to another window), which is the only case in which sifón notifies.
+FAKE_NOTIFICATIONS = """
+window.__shown = [];
+window.__answer = 'granted';
+class FakeNotification {
+  constructor(title, options) { window.__shown.push([title, options.body]); }
+  static get permission() { return localStorage.getItem('fake-permission') || 'default'; }
+  static requestPermission() {
+    localStorage.setItem('fake-permission', window.__answer);
+    return Promise.resolve(window.__answer);
+  }
+}
+window.Notification = FakeNotification;
+document.hasFocus = () => false;
+"""
+
+
+def test_notification_when_a_download_ends_out_of_sight(server, page):
+    page.add_init_script(FAKE_NOTIFICATIONS)
+    search(page, server)
+    download_and_wait(page)
+    assert page.evaluate("window.__shown") == []  # off until the person asks for it
+
+    page.check("#notify")
+    page.click("#clear")
+    search_another(page)
+    download_and_wait(page)
+    assert page.evaluate("window.__shown") == [["Descarga lista", TITLE]]
+
+    page.reload()  # the choice survives a reload
+    search(page, server, "https://fail.example/v")
+    page.click("#download")
+    page.wait_for_selector(f"{JOB}.failed")
+    assert page.evaluate("window.__shown") == [["Falló la descarga", TITLE]]
+
+
+def test_notification_permission_refused_unchecks_and_explains(server, page):
+    page.add_init_script(FAKE_NOTIFICATIONS + "window.__answer = 'denied';")
+    search(page, server, "https://hang.example/v")
+    page.click("#download")
+    page.wait_for_selector("#downloads:not([hidden])")
+    page.click("#notify")  # not check(): the page unchecks it again on purpose
+    page.wait_for_selector("#error:not([hidden])")
+    assert "permiso" in page.inner_text("#error")
+    assert not page.is_checked("#notify")
 
 
 # --- keyboard focus, screen-reader announcement and high contrast (antislop audit 001) ---------
@@ -312,6 +509,10 @@ def test_cancel_button_stops_a_running_download_and_frees_the_page(server, page)
 
 def active_id(page):
     return page.evaluate("document.activeElement.id")
+
+
+def active_class(page):
+    return page.evaluate("document.activeElement.className")
 
 
 def test_focus_moves_to_the_title_when_the_video_is_found(server, page):
@@ -328,37 +529,31 @@ def test_focus_returns_to_the_field_when_the_search_fails(server, page):
     assert active_id(page) == "url"
 
 
-def test_focus_follows_a_download_to_cancel_and_back_to_the_next_action(server, page):
-    page.goto(server)
-    page.fill("#url", "https://hang.example/v")
-    page.click("#fetch")
-    page.wait_for_selector("#card:not([hidden])")
+def test_focus_stays_on_download_and_follows_a_cancel_with_the_keyboard(server, page):
+    search(page, server, "https://hang.example/v")
     page.focus("#download")
     page.keyboard.press("Enter")
-    page.wait_for_selector("#cancel:not([hidden])")
-    assert active_id(page) == "cancel"  # Descargar was disabled under the keyboard user
+    page.wait_for_selector(f"{JOB} .cancel:not([hidden])")
+    assert active_id(page) == "download"  # ready for the next download
 
+    page.focus(f"{JOB} .cancel")
     page.keyboard.press("Enter")  # cancel with the keyboard alone
-    page.wait_for_function("document.getElementById('status').textContent.includes('cancelada')")
+    page.wait_for_function("document.querySelector('.job .status').textContent.includes('cancelada')")
+    assert "retry" in active_class(page)  # Cancelar vanished: Reintentar is next to where it was
+
+    page.keyboard.press("Tab")  # Quitar
+    page.keyboard.press("Enter")
+    assert page.locator(".job").count() == 0
     assert active_id(page) == "download"
 
 
-def test_focus_lands_on_download_again_after_a_finished_download(server, page):
+def test_focus_lands_on_save_again_when_the_cancel_it_was_on_ends(server, page):
     search(page, server)
     with page.expect_download(timeout=10000):
         page.click("#download")
-    page.wait_for_selector("#again:not([hidden])")
-    assert active_id(page) == "again"
-
-
-def test_focus_goes_to_download_when_the_job_fails(server, page):
-    page.goto(server)
-    page.fill("#url", "https://fail.example/v")
-    page.click("#fetch")
-    page.wait_for_selector("#card:not([hidden])")
-    page.click("#download")
-    page.wait_for_selector("#error:not([hidden])")
-    assert active_id(page) == "download"
+        page.focus(f"{JOB} .cancel")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+    assert "again" in active_class(page)
 
 
 def test_the_fixed_link_shows_a_focus_ring_when_it_has_the_focus(server, page):
@@ -399,3 +594,346 @@ def test_high_contrast_mode_keeps_focus_and_selection_visible(server, page, sche
     focused = page.eval_on_selector(".seg label:has(input:checked) span",
                                     "e => { const s = getComputedStyle(e); return [s.outlineStyle, s.outlineWidth]; }")
     assert focused == ["solid", "3px"]
+
+
+# --- playlists and the local queue ----------------------------------------------------------------
+
+
+def test_a_playlist_lists_its_videos_and_downloads_the_chosen_ones(server, page):
+    search(page, server, "https://example.com/list")
+    assert page.get_attribute("#card", "aria-label") == "Lista encontrada"
+    assert page.locator("#entries li").all_inner_texts() == ["Primero\n1:01", "Segundo", "Tercero\n0:05"]
+    assert "3 de 3" in page.inner_text("#playlist-count")
+    assert page.inner_text("#download") == "Descargar 3 videos"
+    assert not page.is_visible("#subs-opt") and not page.is_visible("#lang-opt")
+
+    page.locator("#entries input").nth(1).uncheck()
+    assert page.inner_text("#download") == "Descargar 2 videos"
+    page.click("#select-all")  # not all were chosen: chooses all
+    assert page.locator("#entries input:checked").count() == 3
+    page.click("#select-all")
+    assert page.is_disabled("#download")
+    page.locator("#entries input").nth(0).check()
+    page.locator("#entries input").nth(2).check()
+
+    page.select_option("#height", "720")
+    page.click("#download")
+    page.wait_for_function("document.querySelectorAll('.job .again:not([hidden])').length === 2")
+    assert sorted(page.locator(".job .job-title").all_inner_texts()) == ["Primero", "Tercero"]
+    assert sorted(job["url"] for job in JOBS_SEEN) == ["https://example.com/p1", "https://example.com/p3"]
+    assert {job["height"] for job in JOBS_SEEN} == {"720"}
+
+
+def test_downloads_beyond_the_server_queue_wait_their_turn(tmp_path, page):
+    with running_server(tmp_path, max_workers=1, max_queue=1) as server:
+        search(page, server, "https://example.com/hanglist")
+        page.click("#download")
+        second, first = ".job:nth-child(1)", ".job:nth-child(2)"
+        page.wait_for_function(
+            "document.querySelector('.job:nth-child(1) .status').textContent.includes('Esperando lugar')"
+        )
+        assert "Descargando" in page.inner_text(f"{first} .status") or "En cola" in page.inner_text(f"{first} .status")
+
+        page.click(f"{first} .cancel")  # frees the server's only place
+        page.wait_for_function(
+            "document.querySelector('.job:nth-child(1) .status').textContent.includes('Descargando')"
+        )
+        page.click(f"{second} .cancel")
+        page.wait_for_function("!document.body.classList.contains('busy')")
+
+
+def test_cancelling_a_waiting_download_never_reaches_the_server(tmp_path, page):
+    with running_server(tmp_path, max_workers=1, max_queue=1) as server:
+        search(page, server, "https://example.com/hanglist")
+        page.click("#download")
+        page.wait_for_function(
+            "document.querySelector('.job:nth-child(1) .status').textContent.includes('Esperando lugar')"
+        )
+        page.click(".job:nth-child(1) .cancel")
+        assert "cancelada" in page.inner_text(".job:nth-child(1) .status")
+        page.click(".job:nth-child(2) .cancel")
+        page.wait_for_function("!document.body.classList.contains('busy')")
+        assert [job["url"] for job in JOBS_SEEN] == ["https://hang.example/h1"]
+
+
+# --- retry, incomplete files ----------------------------------------------------------------------
+
+
+def test_retry_runs_a_failed_download_again_in_the_same_card(server, page):
+    search(page, server, "https://flaky.example/v")
+    page.click("#download")
+    page.wait_for_selector(f"{JOB}.failed")
+    with page.expect_download(timeout=10000):
+        page.click(f"{JOB} .retry")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+    assert page.locator(".job").count() == 1
+    assert "failed" not in page.get_attribute(JOB, "class")
+    assert ATTEMPTS["https://flaky.example/v"] == 2
+
+
+def test_an_incomplete_file_is_delivered_with_a_warning(server, page):
+    search(page, server, "https://partial.example/v")
+    with page.expect_download(timeout=10000):
+        page.click("#download")
+    page.wait_for_selector(f"{JOB}.warned")
+    assert "incompleto" in page.inner_text(f"{JOB} .status")
+    assert "no entregó" in page.inner_text(f"{JOB} .detail")
+
+
+# --- more options ---------------------------------------------------------------------------------
+
+
+def test_subtitles_and_audio_language_are_offered_and_sent(server, page):
+    search(page, server, "https://example.com/multi")
+    page.click("#more summary")
+    assert page.locator("#subtitles option").all_inner_texts() == ["Sin subtítulos", "español", "inglés (automáticos)"]
+    assert page.locator("#audio-lang option").all_inner_texts() == ["Original", "inglés (original)", "español"]
+    page.select_option("#subtitles", "es")
+    page.select_option("#audio-lang", "es")
+    page.select_option("#name-template", "uploader_title")
+    page.check("#gentle")
+    download_and_wait(page)
+    assert JOBS_SEEN[-1] == {"url": "https://example.com/multi", "height": "best", "subtitles": "es",
+                             "audio_lang": "es", "name_template": "uploader_title", "gentle": True}
+    assert "subtítulos en español" in page.inner_text(f"{JOB} .job-sub")
+
+    page.click("#clear")
+    search_another(page, "https://example.com/multi")  # all of it is remembered
+    assert page.input_value("#subtitles") == "es" and page.input_value("#audio-lang") == "es"
+    assert page.input_value("#name-template") == "uploader_title" and page.is_checked("#gentle")
+
+
+def test_track_choices_hide_when_there_is_nothing_to_choose(server, page):
+    search(page, server)  # no subtitles, no other audio languages
+    page.click("#more summary")
+    assert not page.is_visible("#subs-opt") and not page.is_visible("#lang-opt")
+    assert page.is_visible("#name-template") and page.is_visible("#gentle")
+    download_and_wait(page)
+    assert JOBS_SEEN[-1]["subtitles"] is None and JOBS_SEEN[-1]["audio_lang"] is None
+
+
+def test_subtitles_are_not_offered_for_audio_only(server, page):
+    search(page, server, "https://example.com/multi")
+    page.click("#more summary")
+    page.select_option("#subtitles", "es")
+    page.check('input[value="audio"]')
+    assert not page.is_visible("#subs-opt") and page.is_visible("#lang-opt")
+    download_and_wait(page)
+    assert JOBS_SEEN[-1]["subtitles"] is None
+
+
+# --- history --------------------------------------------------------------------------------------
+
+
+def test_history_is_off_until_turned_on(server, page):
+    search(page, server)
+    download_and_wait(page)
+    assert page.evaluate("localStorage.getItem('sifon.history')") is None
+    assert not page.is_visible("#history-body")
+
+
+def test_history_keeps_downloads_and_offers_them_again(server, page):
+    page.goto(server)
+    page.check("#history-on")
+    assert page.is_visible("#history-empty")
+    search(page, server)  # reload: the setting survives
+    assert page.is_checked("#history-on")
+    download_and_wait(page)
+    page.wait_for_selector(".history-item")
+    assert page.get_attribute(".history-link", "href") == "https://example.com/v"
+    assert page.inner_text(".history-link") == TITLE
+    assert "clip.mp4" in page.inner_text(".history-item .job-sub")
+
+    page.reload()
+    with page.expect_download(timeout=10000):
+        page.click(".history-item .redo")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+    assert page.locator(".history-item").count() == 2
+
+    page.click(".history-item .forget")
+    assert page.locator(".history-item").count() == 1
+    page.uncheck("#history-on")  # turning it off deletes it
+    assert page.evaluate("localStorage.getItem('sifon.history')") is None
+    assert not page.is_visible("#history-body")
+
+
+def test_history_forgets_old_entries_and_ignores_tampered_ones(server, page):
+    page.goto(server)
+    page.evaluate("""() => {
+        const day = 24 * 60 * 60 * 1000;
+        localStorage.setItem('sifon.prefs', JSON.stringify({history: true, history_days: 7}));
+        localStorage.setItem('sifon.history', JSON.stringify([
+            {url: 'https://example.com/new', title: 'nuevo', choice: {mode: 'audio'}, status: 'done', at: Date.now() - day},
+            {url: 'https://example.com/old', title: 'viejo', choice: {mode: 'audio'}, status: 'done', at: Date.now() - 8 * day},
+            {url: 'javascript:alert(1)', title: 'malo', choice: {}, status: 'done', at: Date.now()},
+            'basura',
+        ]));
+    }""")
+    page.reload()
+    assert page.locator(".history-link").all_inner_texts() == ["nuevo"]
+    assert len(page.evaluate("JSON.parse(localStorage.getItem('sifon.history'))")) == 1
+
+
+# --- from other pages -----------------------------------------------------------------------------
+
+
+def test_a_link_in_the_address_is_searched_but_not_downloaded(server, page):
+    page.goto(f"{server}/?url=https%3A%2F%2Fexample.com%2Fv")
+    page.wait_for_selector("#card:not([hidden])")
+    assert page.input_value("#url") == "https://example.com/v"
+    assert page.evaluate("location.search") == ""  # a reload does not search again
+    page.wait_for_timeout(300)
+    assert page.locator(".job").count() == 0 and JOBS_SEEN == []
+
+
+def test_a_non_web_link_in_the_address_is_ignored(server, page):
+    page.goto(f"{server}/?url=javascript%3Aalert(1)")
+    page.wait_for_timeout(300)
+    assert not page.is_visible("#card") and page.input_value("#url") == ""
+
+
+def test_the_bookmarklet_points_at_this_sifon(server, page):
+    page.goto(server)
+    page.click(".send summary")
+    href = page.get_attribute("#bookmarklet", "href")
+    assert href.startswith("javascript:") and f'"{server}"' in href
+    assert "%" not in href and "#" not in href  # browsers would decode or cut a bookmarklet there
+    page.click("#bookmarklet")  # on this page it only explains how to use it
+    assert page.is_visible("#bookmarklet-hint")
+    assert page.url.rstrip("/") == server
+
+
+# A page with a player: it loads an HLS manifest from another domain and has a <video> file.
+VIDEO_PAGE = """<!doctype html><meta charset="utf-8"><title>Mi página de video</title>
+<video src="https://cdn.example/clips/file.mp4"></video>
+<script>window.loaded = fetch("https://cdn.example/live/master.m3u8?token=abc").then(r => r.text());</script>"""
+
+
+def serve_video_page(page):
+    cors = {"Access-Control-Allow-Origin": "*"}
+    page.route("https://site.example/**", lambda route: route.fulfill(body=VIDEO_PAGE, content_type="text/html"))
+    page.route("https://cdn.example/**", lambda route: route.fulfill(body="#EXTM3U", headers=cors))
+
+
+def test_the_bookmarklet_finds_the_videos_a_page_loaded(server, page):
+    page.goto(server)
+    code = page.get_attribute("#bookmarklet", "href").removeprefix("javascript:")
+    serve_video_page(page)
+    page.goto("https://site.example/watch/1")
+    page.evaluate("window.loaded")
+    page.evaluate("() => { window.open = (url) => { window.opened = url; }; }")
+    page.evaluate(code)
+    opened = page.evaluate("window.opened")
+    params = page.evaluate("(u) => { const q = new URL(u).searchParams; return [q.get('url'), q.get('title'), q.getAll('media')]; }", opened)
+    assert opened.startswith(f"{server}/?")
+    assert params == [
+        "https://site.example/watch/1",
+        "Mi página de video",
+        ["https://cdn.example/live/master.m3u8?token=abc", "https://cdn.example/clips/file.mp4"],  # manifests first
+    ]
+
+
+def picker_url(server):
+    from urllib.parse import urlencode
+
+    query = urlencode([("url", "https://site.example/watch/1"), ("title", "Mi página de video"),
+                       ("media", "https://cdn.example/live/master.m3u8?token=abc"),
+                       ("media", "https://cdn.example/clips/file.mp4")])
+    return f"{server}/?{query}"
+
+
+def test_videos_found_on_a_page_are_offered_and_sent_with_the_page_as_referer(server, page):
+    page.goto(picker_url(server))
+    page.wait_for_selector("#sources:not([hidden])")
+    assert page.evaluate("document.activeElement.id") == "sources-title"
+    assert page.locator("#source-list li").all_inner_texts() == [
+        "Stream HLS · cdn.example · master.m3u8",
+        "Archivo de video · cdn.example · file.mp4",
+        "La página completa (que la analice sifón)",
+    ]
+    assert page.is_checked("#source-list input >> nth=0")
+    page.click("#use-source")
+    page.wait_for_selector("#card:not([hidden])")
+    assert not page.is_visible("#sources")
+    assert INFO_SEEN[-1] == {"url": "https://cdn.example/live/master.m3u8?token=abc",
+                             "referer": "https://site.example/watch/1", "use_browser_cookies": False}
+    assert page.inner_text("#title") == "Mi página de video"  # not the stream's own name
+
+    download_and_wait(page)
+    assert SESSIONS_SEEN[-1] == {"url": "https://cdn.example/live/master.m3u8?token=abc",
+                                 "referer": "https://site.example/watch/1", "title": "Mi página de video",
+                                 "use_browser_cookies": False}
+    assert page.inner_text(f"{JOB} .job-title") == "Mi página de video"
+
+
+def test_choosing_the_whole_page_sends_it_alone(server, page):
+    page.goto(picker_url(server))
+    page.check("#source-list input >> nth=2")
+    page.click("#use-source")
+    page.wait_for_selector("#card:not([hidden])")
+    assert INFO_SEEN[-1] == {"url": "https://site.example/watch/1", "referer": None, "use_browser_cookies": False}
+    download_and_wait(page)
+    assert SESSIONS_SEEN[-1]["referer"] is None and SESSIONS_SEEN[-1]["title"] is None
+
+
+def test_a_link_typed_by_hand_forgets_the_page_it_came_from(server, page):
+    page.goto(picker_url(server))
+    page.click("#use-source")
+    page.wait_for_selector("#card:not([hidden])")
+    page.click("#clear")
+    search_another(page, "https://example.com/v")
+    assert INFO_SEEN[-1]["referer"] is None
+    assert page.inner_text("#title") == TITLE
+
+
+# --- the browser session --------------------------------------------------------------------------
+
+
+def zen_server(tmp_path):
+    from app.browser_cookies import BrowserProfile
+
+    return running_server(tmp_path, app_options={"profile_finder": lambda: BrowserProfile("Zen", tmp_path)})
+
+
+def test_a_private_video_offers_to_try_with_the_browser_session(tmp_path, page):
+    with zen_server(tmp_path) as server:
+        search_url = "https://example.com/members"
+        page.goto(server)
+        page.fill("#url", search_url)
+        page.click("#fetch")
+        page.wait_for_selector("#with-session:not([hidden])")
+        assert page.inner_text("#with-session") == "Probar con mi sesión de Zen"
+        assert INFO_SEEN[-1]["use_browser_cookies"] is False
+
+        page.click("#with-session")
+        page.wait_for_selector("#card:not([hidden])")
+        assert INFO_SEEN[-1]["use_browser_cookies"] is True and not page.is_visible("#with-session")
+        page.click("#more summary")
+        assert page.is_checked("#use-session") and "Zen" in page.inner_text("#session-opt")
+        download_and_wait(page)
+        assert SESSIONS_SEEN[-1]["use_browser_cookies"] is True
+        assert "con tu sesión" in page.inner_text(f"{JOB} .job-sub")
+
+        page.click("#clear")  # the site is remembered: the next search uses the session right away
+        search_another(page, "https://example.com/members/2")
+        assert INFO_SEEN[-1]["use_browser_cookies"] is True
+
+        assert page.get_attribute("#more", "open") is not None  # "Más opciones" stays open between searches
+        assert page.is_checked("#use-session")
+        page.uncheck("#use-session")  # and forgotten when unticked
+        download_and_wait(page)
+        assert SESSIONS_SEEN[-1]["use_browser_cookies"] is False
+        page.click("#clear")
+        search_another(page)
+        assert INFO_SEEN[-1]["use_browser_cookies"] is False
+
+
+def test_without_a_browser_profile_the_session_is_never_offered(server, page):
+    page.goto(server)
+    page.fill("#url", "https://example.com/members")
+    page.click("#fetch")
+    page.wait_for_selector("#error:not([hidden])")
+    assert not page.is_visible("#with-session")
+    search_another(page)
+    page.click("#more summary")
+    assert not page.is_visible("#session-opt")

@@ -31,7 +31,7 @@ def results_of(**counts):
 # classification
 
 
-ENVIRONMENT_CODES = (ErrorCode.NETWORK, ErrorCode.LOGIN_REQUIRED)
+ENVIRONMENT_CODES = (ErrorCode.NETWORK, ErrorCode.LOGIN_REQUIRED, ErrorCode.RATE_LIMITED)
 
 
 @pytest.mark.parametrize("code", ENVIRONMENT_CODES)

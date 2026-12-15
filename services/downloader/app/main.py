@@ -8,25 +8,30 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
 import yt_dlp.version
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app import __version__
+from app import __version__, notify
 from app.config import Settings, load_settings
+from app.browser_cookies import cookies_option, find_profile
+from app.destination import output_dir as configured_output_dir
 from app.egress_proxy import EgressProxy
 from app.errors import HTTP_STATUS, DownloadFailure, ErrorCode
 from app.extractor import fetch_info
+from app.file_actions import open_default, reveal
+from app.formats import HEIGHT_PATTERN, LANGUAGE_PATTERN, OUTTMPLS, REFERER_PATTERN
 from app.hardening import limit_process_memory, route_environment_through
 from app.jobs import ALIVE_FILE, JobManager
-from app.paths import SERVICE_DIR, jobs_log_path, web_dir
+from app.paths import SERVICE_DIR, data_dir, jobs_log_path, web_dir
 from app.runtimes import detect_js_runtime, js_runtimes_option
 from app.urlcheck import validate_url
+from app.user_state import StateStore, TooLarge
 from app.ytdlp_runner import run_download
 
 WEB_DIR = web_dir()
@@ -34,26 +39,67 @@ __all__ = ["create_app", "server_app", "contract", "SERVICE_DIR", "WEB_DIR"]
 
 log = logging.getLogger("videodownloader")
 
-HeightChoice = Literal["360", "480", "720", "1080", "1440", "2160", "best"]
+# One choice per file-name template in formats.OUTTMPLS.
+NameTemplate = Literal[tuple(OUTTMPLS)]
 
 
-class InfoRequest(BaseModel):
+class SessionFields(BaseModel):
+    """How sifón presents itself to the site: as its own page and, if asked, as its user."""
+
+    referer: str | None = Field(
+        default=None, pattern=REFERER_PATTERN, description="Page the video was found on, sent as Referer"
+    )
+    use_browser_cookies: bool = Field(
+        default=False, description="Use the cookies of the Zen/Firefox profile (see /api/health browser_session)"
+    )
+
+
+class InfoRequest(SessionFields):
     url: str
 
 
+class SubtitleTrack(BaseModel):
+    code: str
+    name: str | None = None
+    automatic: bool = False
+
+
+class AudioLanguage(BaseModel):
+    code: str
+    original: bool = False
+
+
+class PlaylistEntry(BaseModel):
+    url: str
+    title: str
+    duration: float | None = None
+
+
 class InfoResponse(BaseModel):
+    kind: Literal["video", "playlist"] = "video"
     title: str
     thumbnail: str | None = None
     duration: float | None = None
     uploader: str | None = None
     heights: list[int]
+    subtitles: list[SubtitleTrack] = []
+    audio_languages: list[AudioLanguage] = []
+    entries: list[PlaylistEntry] = Field(default=[], description="Videos of a playlist (kind=playlist)")
 
 
-class JobRequest(BaseModel):
+class JobRequest(SessionFields):
     url: str
     mode: Literal["video", "audio"]
-    height: HeightChoice = "best"
+    height: str = Field(default="best", pattern=HEIGHT_PATTERN, description='"best" or a pixel height')
     audio_format: Literal["mp3", "m4a", "opus"] = "mp3"
+    container: Literal["mp4", "mkv"] = "mp4"
+    subtitles: str | None = Field(default=None, pattern=LANGUAGE_PATTERN, description="Subtitle language to embed (video)")
+    audio_lang: str | None = Field(default=None, pattern=LANGUAGE_PATTERN, description="Audio track language")
+    name_template: NameTemplate = "title_id"
+    gentle: bool = Field(default=False, description="Slower requests, fewer 429 / bot checks")
+    title: str | None = Field(
+        default=None, min_length=1, max_length=200, description="File name instead of yt-dlp's title"
+    )
 
 
 class JobCreated(BaseModel):
@@ -66,8 +112,15 @@ class JobStatus(BaseModel):
     speed: float | None = None
     eta: float | None = None
     filename: str | None = None
+    path: str | None = Field(default=None, description="Absolute path of the finished file, wherever it is")
+    saved: bool = Field(default=False, description="The file was moved into the output folder (nobody else will)")
+    warning: Literal["INCOMPLETE"] | None = None
     error_code: ErrorCode | None = None
     error_message: str | None = None
+
+
+class ActionResponse(BaseModel):
+    ok: bool
 
 
 class HealthResponse(BaseModel):
@@ -81,6 +134,8 @@ class HealthResponse(BaseModel):
     max_duration_min: int
     max_concurrent: int
     max_queue: int
+    browser_session: str | None = Field(default=None, description="Browser whose session can be used, e.g. Zen")
+    saves_to_disk: bool = Field(default=False, description="Finished files are moved to a folder of the user's own")
 
 
 class ErrorBody(BaseModel):
@@ -158,13 +213,20 @@ def _sweep_stale_temp_dirs(root: Path, keep: Path, now: float | None = None) -> 
 
 def create_app(
     manager: JobManager | None = None,
-    info_fetcher: Callable[[str], dict] | None = None,
+    info_fetcher: Callable[..., dict] | None = None,
     url_validator: Callable[[str], str] = validate_url,
     serve_web: bool = True,
     allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS,
     settings: Settings | None = None,
     egress: EgressProxy | None = None,
     route_environment: bool = False,
+    profile_finder: Callable = find_profile,
+    output_dir: Path | None = None,
+    state: StateStore | None = None,
+    focuser: Callable[[], bool] | None = None,
+    notifier: Callable | None = None,
+    revealer: Callable[[Path], None] = reveal,
+    opener: Callable[[Path], None] = open_default,
 ) -> FastAPI:
     settings = settings or load_settings()
     # Every yt-dlp request goes through this proxy; it enforces the private-network block.
@@ -177,6 +239,17 @@ def create_app(
     proxy_url = (lambda: egress.url) if egress is not None else (lambda: None)
     info_proxy_url = (lambda: info_egress.url) if info_egress is not None else proxy_url
 
+    # The page owns these two documents; the server only keeps them, in the data folder, so that
+    # they survive a port change and a second window (or the app's own window) sees them. Resolved
+    # on first use: an app built by tests that never touches them does not create folders.
+    store = state
+
+    def state_store() -> StateStore:
+        nonlocal store
+        if store is None:
+            store = StateStore(data_dir() / "ui")
+        return store
+
     if manager is None:
         root = Path(tempfile.gettempdir())
         base = root / f"{TEMP_PREFIX}{os.getpid()}"
@@ -185,7 +258,11 @@ def create_app(
 
         def runner(job, on_progress):
             return run_download(
-                job, on_progress, proxy=proxy_url(), max_duration_s=settings.max_duration_min * 60
+                job,
+                on_progress,
+                proxy=proxy_url(),
+                max_duration_s=settings.max_duration_min * 60,
+                profile_finder=profile_finder,
             )
 
         manager = JobManager(
@@ -197,10 +274,22 @@ def create_app(
             max_queue=settings.max_queue,
             max_filesize_bytes=settings.max_filesize_bytes,
             min_free_disk_bytes=settings.min_free_disk_bytes,
+            output_dir=output_dir,
+            # The toast is raised only when the page's "Avisarme cuando terminen" is on.
+            on_finish=notify.in_background(
+                notify.listener(notifier, lambda: state_store().get("prefs").get("notify") is True)
+            ),
         )
     if info_fetcher is None:
-        def info_fetcher(url: str) -> dict:
-            return fetch_info(url, proxy=info_proxy_url(), js_runtimes=js_runtimes_option())
+        # Called as info_fetcher(url, referer=..., use_browser_cookies=...).
+        def info_fetcher(url: str, referer: str | None = None, use_browser_cookies: bool = False) -> dict:
+            return fetch_info(
+                url,
+                proxy=info_proxy_url(),
+                js_runtimes=js_runtimes_option(),
+                referer=referer,
+                cookies_from_browser=cookies_option(use_browser_cookies, profile_finder),
+            )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -267,13 +356,15 @@ def create_app(
             "max_duration_min": settings.max_duration_min,
             "max_concurrent": settings.max_concurrent,
             "max_queue": settings.max_queue,
+            "browser_session": session.browser if (session := profile_finder()) else None,
+            "saves_to_disk": manager.output_dir is not None,
         }
 
     @app.post("/api/info", response_model=InfoResponse, responses={400: {"model": ErrorBody}})
     def info(req: InfoRequest):
         url = url_validator(req.url)
         try:
-            return info_fetcher(url)
+            return info_fetcher(url, referer=req.referer, use_browser_cookies=req.use_browser_cookies)
         except DownloadFailure:
             raise
         except Exception as exc:
@@ -293,7 +384,7 @@ def create_app(
     )
     def create_job(req: JobRequest):
         url = url_validator(req.url)
-        job = manager.create(url, req.mode, req.height, req.audio_format)
+        job = manager.create(url, **req.model_dump(exclude={"url"}))
         return {"job_id": job.id}
 
     @app.get(
@@ -328,28 +419,90 @@ def create_app(
         },
     )
     def job_file(job_id: str):
+        path = finished_file(job_id)
+        return FileResponse(path, filename=path.name)
+
+    def finished_file(job_id: str) -> Path:
+        """The file of a job that is done, or the HTTP error that says why there is none."""
         job = manager.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="job not found")
         if job.status != "done" or job.file_path is None or not job.file_path.is_file():
             raise HTTPException(status_code=409, detail="file not ready")
-        return FileResponse(job.file_path, filename=job.filename)
+        return job.file_path
+
+    @app.post(
+        "/api/jobs/{job_id}/reveal",
+        response_model=ActionResponse,
+        responses={404: {"description": "Unknown job"}, 409: {"description": "Job is not finished or failed"}},
+    )
+    def reveal_file(job_id: str):
+        """Show the finished file in the file manager, selected. No browser involved."""
+        revealer(finished_file(job_id))
+        return {"ok": True}
+
+    @app.post(
+        "/api/jobs/{job_id}/open",
+        response_model=ActionResponse,
+        responses={404: {"description": "Unknown job"}, 409: {"description": "Job is not finished or failed"}},
+    )
+    def open_file(job_id: str):
+        """Play the finished file with whatever program the system uses for it."""
+        opener(finished_file(job_id))
+        return {"ok": True}
+
+    @app.post("/api/app/focus", response_model=ActionResponse)
+    def focus_window():
+        """Bring the window to the front. `ok: false` when there is no window to show."""
+        return {"ok": bool(focuser is not None and focuser())}
+
+    @app.get("/api/prefs", response_model=dict[str, Any])
+    def get_prefs():
+        return state_store().get("prefs")
+
+    @app.put("/api/prefs", response_model=ActionResponse, responses={413: {"description": "Document too large"}})
+    def put_prefs(prefs: dict[str, Any]):
+        try:
+            state_store().put("prefs", prefs)
+        except TooLarge:
+            raise HTTPException(status_code=413, detail="prefs too large") from None
+        return {"ok": True}
+
+    @app.get("/api/history", response_model=list[dict[str, Any]])
+    def get_history():
+        return state_store().get("history")
+
+    @app.put("/api/history", response_model=ActionResponse, responses={413: {"description": "Document too large"}})
+    def put_history(entries: list[dict[str, Any]]):
+        try:
+            state_store().put("history", entries)
+        except TooLarge:
+            raise HTTPException(status_code=413, detail="history too large") from None
+        return {"ok": True}
 
     if serve_web and WEB_DIR.is_dir():
         app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
 
 
-def server_app() -> FastAPI:
+def server_app(focuser: Callable[[], bool] | None = None) -> FastAPI:
     """Entry point of the real server (`uvicorn app.main:server_app --factory`, used by run.cmd).
 
     create_app stays free of process-wide side effects so tests can build many apps; this one
-    adds the memory cap and routes child processes through the egress proxy.
+    adds the memory cap, routes child processes through the egress proxy, saves the finished
+    files on disk (`SIFON_OUTPUT_DIR`, or the user's Downloads folder) and announces them with a
+    Windows notification when the page asked for it.
     """
     settings = load_settings()
     if not limit_process_memory(settings.max_memory_bytes):
         log.warning("running without a memory cap")
-    return create_app(settings=settings, route_environment=True)
+    return create_app(
+        settings=settings,
+        route_environment=True,
+        output_dir=configured_output_dir(),
+        focuser=focuser,
+        notifier=notify.announce,
+    )
 
 
 def contract() -> dict:

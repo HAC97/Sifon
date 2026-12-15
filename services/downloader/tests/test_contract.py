@@ -35,7 +35,7 @@ def client(tmp_path):
     manager = JobManager(tmp_path / "jobs", runner)
     app = create_app(
         manager=manager,
-        info_fetcher=lambda url: {"title": "T", "thumbnail": None, "duration": 1, "uploader": None, "heights": [720]},
+        info_fetcher=lambda url, **_: {"title": "T", "thumbnail": None, "duration": 1, "uploader": None, "heights": [720]},
         url_validator=lambda u: u,
         serve_web=False,
     )
@@ -67,7 +67,7 @@ def test_responses_validate_against_committed_schemas(client):
 
 
 def test_error_body_validates_against_committed_schema(tmp_path):
-    def failing(url):
+    def failing(url, **_options):
         raise DownloadFailure(ErrorCode.UNSUPPORTED_SITE)
 
     manager = JobManager(tmp_path / "jobs", lambda job, cb: job.dir)

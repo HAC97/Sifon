@@ -6,6 +6,31 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado
 
 ### Agregado
 
+- **Bandeja**: al cerrar la ventana de sifón queda en la bandeja (ícono cerca del reloj) con **Abrir sifón** y **Cerrar sifón** (`app/tray.py`, `pystray`); abrir sifón de nuevo con la ventana escondida también la trae al frente. Sin pystray/Pillow no hay bandeja y cerrar la ventana termina sifón.
+- **Avisos al terminar por Windows**: la casilla *Avisarme cuando terminen* ahora hace que el servidor muestre una notificación de Windows (`winotify`, `app/notify.py`) cuando una descarga termina o falla, con el archivo como destino del clic; ya no depende de que la pestaña esté abierta ni de permisos del navegador (`new Notification` se fue de la página).
+- **La página en su propia ventana**: el ejecutable abre la página dentro de una ventana WebView2 (`pywebview` + runtime de Edge) en vez de mandarla al navegador (`app/app_window.py`); cerrar la ventana la esconde en la bandeja y abrir sifón de nuevo la trae al frente. Si el runtime WebView2 no está, o con `--browser`, sigue abriendo la página en el navegador con la ventana chica de control. El `localStorage` de la ventana se guarda en `<datos>/webview`, así que la página conserva su copia entre ejecuciones.
+- **El archivo terminado va a tu carpeta de Descargas por defecto** (`%USERPROFILE%\Downloads`): ya no depende de que el navegador baje la copia. `SIFON_OUTPUT_DIR` elige otra carpeta y `SIFON_OUTPUT_DIR=off` vuelve al comportamiento anterior (el archivo queda en temporal y lo baja el navegador).
+- **Preferencias e historial guardados por el servidor**: `GET`/`PUT /api/prefs` y `/api/history` en `<datos>/ui` (`app/user_state.py`, reemplazo atómico, tope 512 KB). Antes vivían solo en `localStorage`, atado al puerto: si el puerto cambiaba se perdían. La página sincroniza al cargar (`syncState`) y sigue usando `localStorage` como copia inmediata; la casilla pasa a llamarse **Guardar historial**.
+- **Abrir sifón de nuevo trae la ventana al frente**: `POST /api/app/focus`; la segunda ejecución se lo pide a la que corre y solo abre el navegador si no hay ventana que mostrar (`app/desktop.py`).
+- **Guardar sin el navegador** (`SIFON_OUTPUT_DIR`): con esa variable puesta, el archivo terminado se mueve a esa carpeta apenas termina la descarga, en vez de esperar a que el navegador baje la copia (`app/destination.py`). Nunca pisa un archivo que ya esté ahí: agrega ` (1)`, ` (2)`… Si el movimiento falla, la descarga queda en la carpeta temporal y `saved` lo dice, así que no se pierde. El TTL y **Quitar** dejan de borrar el archivo guardado. La página no baja la copia en ese caso y muestra **Abrir carpeta**. Es la base para la ventana propia de la aplicación, sin navegador.
+- `GET /api/jobs/{id}` informa `path` (ruta absoluta del archivo) y `saved`; `/api/health` informa `saves_to_disk`.
+- `POST /api/jobs/{id}/reveal` (explorador con el archivo seleccionado) y `POST /api/jobs/{id}/open` (el programa asociado) sobre el archivo terminado; `404`/`409` igual que `/file` (`app/file_actions.py`).
+- **Varias descargas a la vez en la página**: cada descarga va a una lista **Descargas** con su progreso, **Cancelar**, **Guardar otra vez** y **Quitar** (que descarta el archivo temporal). La ✕ ya no espera a que termine una descarga: se puede buscar y agregar otro video mientras la anterior sigue.
+- **Video en MKV**: `POST /api/jobs` acepta `container` (`mp4` por defecto, o `mkv`). Con MKV no se priorizan los códecs compatibles con MP4, así que se puede bajar AV1/VP9 con Opus. La reparación de MP4 (`mp4_repair`) solo se aplica a archivos `.mp4`.
+- **Preferencias recordadas** al descargar: calidad (se elige la misma o la más cercana por debajo; una calidad elegida automáticamente no reemplaza la preferida), MP4/MKV, formato de audio y video o solo audio **por sitio**. La página las guarda en `localStorage` (clave `sifon.prefs`) como copia inmediata y el servidor en `<datos>/ui/prefs.json`.
+- **Aviso al terminar**: casilla *Avisarme cuando terminen*; notificación del navegador cuando una descarga termina o falla y la página no tiene el foco.
+- **Listas de reproducción**: `POST /api/info` devuelve `kind: "playlist"` con sus `entries` (extracción plana, hasta 200); la página las muestra con casillas y crea una descarga por video. Una lista de un solo video se muestra como ese video.
+- **Cola en la página**: si el servidor responde `QUEUE_FULL`, la tarjeta queda en *Esperando lugar…* y se envía sola cuando termina otra descarga.
+- **Subtítulos e idioma del audio**: `/api/info` informa `subtitles` (subidos y los automáticos del idioma hablado) y `audio_languages` (con la original marcada); `POST /api/jobs` acepta `subtitles` (se incrustan en el video) y `audio_lang` (con vuelta a la pista por defecto si falta). Ambos se validan como etiqueta de idioma porque terminan dentro de filtros de yt-dlp.
+- **Nombre del archivo**: `name_template` (`title_id`, `title`, `uploader_title`, `date_title`).
+- **Modo suave** (`gentle`): pausas entre pedidos y bloques de 10 MB para que el sitio limite menos.
+- Códigos de error `RATE_LIMITED` (HTTP 429 y el "confirm you're not a bot" de YouTube, que antes se informaba como `LOGIN_REQUIRED`) y `DRM`. Los evals cuentan `RATE_LIMITED` como problema de red, igual que antes `LOGIN_REQUIRED`.
+- **Aviso de archivo incompleto**: `GET /api/jobs/{id}` informa `warning: "INCOMPLETE"` cuando yt-dlp salteó fragmentos de un stream; la página lo muestra en la tarjeta.
+- **Reintentar** en las descargas fallidas o canceladas.
+- **Historial opcional** en el navegador (`sifon.history`): apagado por defecto, se olvida a los 7/30/90 días, con *Bajar de nuevo*; desactivarlo lo borra.
+- **Desde otras páginas**: `/?url=<enlace>` llena el campo y busca (nunca descarga solo); botón para arrastrar a favoritos que abre sifón con la página actual.
+- **El botón de favoritos encuentra los videos de la página**: lee la lista de recursos que la página ya cargó (Resource Timing, sin extensión) y los `<video>`, y manda a sifón los `.m3u8`, `.mpd` y archivos de video (`?url=&title=&media=`). sifón muestra qué encontró para elegir (o la página completa) y baja el elegido con la página como *Referer* y el título de la página como nombre. `POST /api/info` y `POST /api/jobs` aceptan `referer`; `POST /api/jobs`, `title`.
+- **Usar tu sesión del navegador** (Zen y otros Firefox): `use_browser_cookies` en `/api/info` y `/api/jobs` lee las cookies del perfil más reciente con `cookiesfrombrowser` de yt-dlp. Apagado por defecto: aparece **Probar con mi sesión de Zen** cuando una búsqueda da `LOGIN_REQUIRED`, y la casilla en Más opciones se recuerda por sitio. `/api/health` informa `browser_session`; código nuevo `NO_BROWSER_SESSION`. El README deja de decir que sifón nunca inicia sesión.
 - `packaging/winget/make_manifest.py`: genera, a partir del propio release (URL y `SHA256SUMS.txt`), los cuatro archivos del manifiesto de winget (`HAC97.sifon`), con tests; el resultado pasa `winget validate` sin advertencias. Guía en `packaging/winget/README.md`.
 - README: secciones **Privacidad** y **Política de firma de código** (requisito de SignPath Foundation); `docs/code-signing.md`.
 
@@ -15,6 +40,8 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado
 
 ### Corregido
 
+- Un video que solo ofrece alturas fuera de la lista fija (144p, 240p, …) no se podía bajar eligiéndolas: la API rechazaba la altura con 422. Ahora `height` acepta `best` o cualquier altura en píxeles.
+- "The playlist does not exist" se informa como `UNSUPPORTED_SITE`, no como `UNKNOWN`.
 - Página web, accesibilidad (auditoría en `anti-slop/audit-001-2026-10-07.md`):
   - Con el enlace ya fijado, el campo vuelve a mostrar el anillo de foco.
   - El foco ya no se pierde cuando desaparece o se deshabilita el botón que lo tenía: al encontrar el video pasa al título (y un lector de pantalla lo lee), al descargar pasa a «Cancelar descarga» y al terminar a «Descargar otra vez» o «Descargar»; si la búsqueda falla vuelve al campo.

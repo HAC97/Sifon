@@ -7,7 +7,11 @@ from app.errors import USER_MESSAGES, DownloadFailure, ErrorCode, map_error
     "message, expected",
     [
         ("ERROR: Unsupported URL: https://example.com/x", ErrorCode.UNSUPPORTED_SITE),
-        ("ERROR: [youtube] abc: Sign in to confirm you're not a bot", ErrorCode.LOGIN_REQUIRED),
+        # YouTube's bot check is the site throttling this IP, not a login the user could do.
+        ("ERROR: [youtube] abc: Sign in to confirm you're not a bot", ErrorCode.RATE_LIMITED),
+        ("ERROR: Unable to download webpage: HTTP Error 429: Too Many Requests", ErrorCode.RATE_LIMITED),
+        ("ERROR: [Netflix] 80018499: This video is DRM protected", ErrorCode.DRM),
+        ("ERROR: [youtube:tab] PLx: YouTube said: The playlist does not exist.", ErrorCode.UNSUPPORTED_SITE),
         ("ERROR: Private video. Sign in if you've been granted access", ErrorCode.LOGIN_REQUIRED),
         ("ERROR: This video is not available in your country", ErrorCode.GEO_BLOCKED),
         ("ERROR: The uploader has blocked it in your country on copyright grounds", ErrorCode.GEO_BLOCKED),

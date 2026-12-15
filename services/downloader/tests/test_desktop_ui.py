@@ -132,3 +132,20 @@ def test_checking_disables_the_button(root, tmp_path):
     window.refresh()
     assert "disabled" in window.update_button.state()
     assert "Buscando" in window.ytdlp.get()
+
+
+def test_a_focus_request_brings_a_hidden_window_to_the_front(root, tmp_path):
+    from app.desktop import WindowFocus
+
+    window, desktop, _ = make(root, tmp_path, )
+    desktop.focuser = WindowFocus()
+    assert desktop.focuser() is False  # no window advertised yet
+    desktop.focuser.available = True
+    root.withdraw()  # the person minimized or hid it
+    assert desktop.focuser() is True
+
+    window.refresh()
+
+    assert root.state() == "normal"
+    assert not desktop.focuser.requested.is_set()  # already served
+

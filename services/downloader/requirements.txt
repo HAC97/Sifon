@@ -1,3 +1,7 @@
 fastapi>=0.115
 uvicorn[standard]>=0.30
 yt-dlp[default,curl-cffi]
+pywebview>=6
+winotify>=1.1
+pystray>=0.19
+pillow>=10

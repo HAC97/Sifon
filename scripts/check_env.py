@@ -36,6 +36,10 @@ LIBRARIES = {
     "yt_dlp": "yt-dlp",
     "curl_cffi": "curl-cffi",
     "yt_dlp_ejs": "yt-dlp-ejs",
+    "webview": "pywebview",
+    "winotify": "winotify",
+    "pystray": "pystray",
+    "PIL": "pillow",
 }
 
 Result = tuple[str, str, str]  # (level, name, detail)
