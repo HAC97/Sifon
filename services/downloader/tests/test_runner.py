@@ -185,7 +185,7 @@ def clip(name, *codecs):
     [
         ("mp4", clip("v.mkv", "-c:v", "mpeg4", "-c:a", "aac"), "v.mp4", False),
         ("mkv", clip("v.mp4", "-c:v", "mpeg4", "-c:a", "aac"), "v.mkv", False),
-        ("mp4", clip("v.avi", "-c:v", "ffv1", "-c:a", "pcm_s16le"), "v.avi", True),  # mp4 cannot hold ffv1
+        ("mp4", clip("v.avi", "-c:v", "wmv2", "-c:a", "aac"), "v.avi", True),  # no ffmpeg version puts wmv2 in an mp4
         ("mp4", clip("v.m4a", "-map", "1:a", "-c:a", "aac"), "v.m4a", True),  # no video at all
     ],
 )
