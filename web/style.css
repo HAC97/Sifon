@@ -70,6 +70,7 @@ h1 {
 .found .brand { margin-bottom: 14px; }
 .found h1 { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); } /* still read aloud */
 .found .sub { display: none; }
+@media (max-height: 600px) { .found .page { padding-top: 10px; } } /* the smallest window, with Windows' taller fonts */
 
 /* the paste bar is the hero of the page */
 .drop {
