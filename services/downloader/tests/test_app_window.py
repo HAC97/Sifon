@@ -34,6 +34,11 @@ class FakeWindow:
         self.show_calls = 0
         self.hide_calls = 0
         self.destroy_calls = 0
+        self.waiting = 0  # downloads the page has not sent yet
+
+    def evaluate_js(self, script):
+        assert script == "waiting.length"
+        return self.waiting
 
     def restore(self):
         self.restore_calls += 1
@@ -45,7 +50,9 @@ class FakeWindow:
         self.hide_calls += 1
 
     def destroy(self):
-        self.destroy_calls += 1
+        """Like pywebview's: it closes the form, which raises `closing`, and any handler can veto it."""
+        if all(handler() is not False for handler in self.events.closing.handlers):
+            self.destroy_calls += 1
 
 
 class FakeWebview(types.ModuleType):
@@ -57,6 +64,7 @@ class FakeWebview(types.ModuleType):
         self.started = []
         self.on_start = on_start
         self.window = FakeWindow()
+        self.settings = {"ALLOW_DOWNLOADS": False}
 
     def create_window(self, *args, **kwargs):
         self.created.append((args, kwargs))
@@ -99,8 +107,18 @@ def fake_tray(monkeypatch):
     return FakeTray
 
 
-def desktop_stub(tmp_path, focuser=None):
-    return types.SimpleNamespace(url="http://127.0.0.1:8123", data_dir=tmp_path, focuser=focuser)
+def desktop_stub(tmp_path, focuser=None, active=lambda: 0):
+    server = types.SimpleNamespace(active_jobs=active)
+    return types.SimpleNamespace(url="http://127.0.0.1:8123", data_dir=tmp_path, focuser=focuser, server=server)
+
+
+def wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for condition")
 
 
 # --- which shell to use -------------------------------------------------------------------------
@@ -197,6 +215,7 @@ def test_the_window_loads_the_page_and_keeps_its_own_storage(tmp_path, monkeypat
     assert started["gui"] == "edgechromium"
     assert started["private_mode"] is False, "the page keeps localStorage between runs"
     assert started["storage_path"] == str(tmp_path / "webview")
+    assert fake.settings["ALLOW_DOWNLOADS"] is True, "Guardar una copia must work in the window"
 
 
 def test_the_window_is_focusable_while_it_exists_and_not_after(tmp_path, monkeypatch):
@@ -296,7 +315,8 @@ def test_closing_the_window_hides_it_to_the_tray_and_the_tray_brings_it_back(tmp
     assert (window.restore_calls, window.show_calls) == (1, 1)
 
     tray_icon.on_quit()
-    assert window.destroy_calls == 1
+    wait_for(lambda: window.destroy_calls == 1)
+    assert window.hide_calls == 1, "quitting must not end up hiding the window again"
 
 
 def test_without_a_tray_closing_the_window_quits(tmp_path, monkeypatch):
@@ -312,5 +332,71 @@ def test_without_a_tray_closing_the_window_quits(tmp_path, monkeypatch):
 
     app_window.show(desktop_stub(tmp_path))
 
-    assert fake.window.events.closing.handlers[0]() is True
+    fake.window.events.closing.handlers[0]()
+    wait_for(lambda: fake.window.destroy_calls == 1)
     assert FakeTray.instances[0].calls == ["start", "stop"]
+
+
+# --- leaving with downloads unfinished ----------------------------------------------------------
+
+
+def quit_with(answer, active, waiting=0):
+    window = FakeWindow()
+    window.waiting = waiting
+    asked = []
+    leave = app_window.Quit(window, lambda: active[0], ask=lambda n: asked.append(n) or answer[0], interval=0.01)
+    return window, asked, leave
+
+
+def test_nothing_running_quits_without_asking():
+    window, asked, leave = quit_with(["stay"], [0])
+    leave.request()
+    wait_for(lambda: window.destroy_calls == 1)
+    assert asked == [] and leave.leaving
+
+
+def test_the_question_counts_what_the_page_has_not_sent_and_staying_changes_nothing():
+    window, asked, leave = quit_with(["stay"], [2], waiting=3)
+    leave.request()
+    wait_for(lambda: asked == [5])
+    time.sleep(0.05)
+    assert window.destroy_calls == 0 and not leave.leaving
+
+
+def test_quitting_now_does_not_wait_for_the_downloads():
+    window, _, leave = quit_with(["now"], [2])
+    leave.request()
+    wait_for(lambda: window.destroy_calls == 1)
+
+
+def test_quitting_when_they_end_waits_for_the_server_and_for_the_page():
+    active = [1]
+    window, _, leave = quit_with(["wait"], active, waiting=1)
+    leave.request()
+    time.sleep(0.05)
+    active[0] = 0
+    time.sleep(0.05)
+    assert window.destroy_calls == 0, "the page still has one to send"
+    window.waiting = 0
+    wait_for(lambda: window.destroy_calls == 1)
+
+
+def test_waiting_to_quit_can_be_taken_back():
+    active, answer = [1], ["wait"]
+    window, asked, leave = quit_with(answer, active)
+    leave.request()
+    wait_for(lambda: len(asked) == 1)
+    answer[0] = "stay"
+    leave.request()
+    wait_for(lambda: len(asked) == 2)
+    time.sleep(0.05)
+    active[0] = 0
+    time.sleep(0.05)
+    assert window.destroy_calls == 0
+
+
+def test_a_page_that_does_not_answer_does_not_block_the_exit():
+    window, _, leave = quit_with(["stay"], [0])
+    window.evaluate_js = lambda script: 1 / 0
+    leave.request()
+    wait_for(lambda: window.destroy_calls == 1)

@@ -142,7 +142,7 @@ def test_title_can_receive_focus_so_the_result_is_announced():
 
 def test_a_file_the_server_saved_is_not_downloaded_again_by_the_browser():
     js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert "if (!job.saved) triggerDownload(jobId);" in js
+    assert 'if (job.delivery === "temp") triggerDownload(view.id);' in js
 
 
 def test_a_saved_file_can_be_shown_in_the_file_manager_from_the_page():
@@ -157,8 +157,8 @@ def test_a_saved_file_can_be_shown_in_the_file_manager_from_the_page():
 
 def test_preferences_and_history_are_also_kept_by_the_server():
     js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
-    assert 'putJson("/api/prefs"' in js
-    assert 'putJson("/api/history"' in js
+    assert "localStorage.setItem" not in js, "the server has the only copy"
+    assert '"If-Match": doc.revision' in js, "a window must not overwrite what another one saved"
     assert "await syncState();" in js, "the page must read the server's copy before painting"
 
 

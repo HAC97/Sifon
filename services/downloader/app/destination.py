@@ -7,8 +7,10 @@ finishes.
 """
 from __future__ import annotations
 
+import errno
 import os
 import shutil
+import uuid
 from pathlib import Path
 from typing import Mapping
 
@@ -54,6 +56,42 @@ def unique_path(folder: Path, name: str) -> Path:
 def move_into(source: Path, folder: Path) -> Path:
     """Move `source` into `folder` (created if needed) and return where it ended up."""
     folder.mkdir(parents=True, exist_ok=True)
-    target = unique_path(folder, Path(source).name)
-    shutil.move(str(source), str(target))
-    return Path(target)
+    source = Path(source)
+    try:
+        return _publish(source, folder, source.name)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise
+    # Another drive (or a rename the system refused): copy under a name of our own first, so a
+    # copy that is cut short never looks like a finished file and the original is still there.
+    temp = folder / f".sifon-{uuid.uuid4().hex}.part"
+    try:
+        shutil.copy2(source, temp)
+        target = _publish(temp, folder, source.name)
+    finally:
+        temp.unlink(missing_ok=True)
+    try:
+        source.unlink()
+    except OSError:
+        pass  # still open somewhere: the job's temp folder is swept later
+    return target
+
+
+def _publish(source: Path, folder: Path, name: str) -> Path:
+    """Rename `source` to a free name in `folder` (same drive) without ever replacing a file."""
+    while True:
+        target = unique_path(folder, name)
+        try:
+            if os.name == "nt":
+                os.rename(source, target)  # refuses an existing target
+            else:
+                # Here a rename replaces silently: take the name first, then replace our own empty file.
+                target.open("xb").close()
+                try:
+                    os.replace(source, target)
+                except OSError:
+                    target.unlink()
+                    raise
+        except FileExistsError:
+            continue  # another download took the name in between
+        return target

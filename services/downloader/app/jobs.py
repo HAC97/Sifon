@@ -6,7 +6,7 @@ import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,8 +40,10 @@ class Job:
     referer: str | None = None
     use_browser_cookies: bool = False
     title: str | None = None  # names the file instead of yt-dlp's title (a bare stream has none)
-    warning: str | None = None  # "INCOMPLETE": the site skipped parts of the stream
-    percent: float = 0.0
+    warning: str | None = None  # "INCOMPLETE": the site skipped parts of the stream; "CONTAINER": not the format asked for
+    percent: float = 0.0  # of the track being downloaded; 0 while its size is unknown
+    track: str | None = None  # "video" / "audio" when they come separately
+    part: str | None = field(default=None, repr=False)  # file being downloaded, to notice the next track
     speed: float | None = None
     eta: float | None = None
     filename: str | None = None
@@ -52,6 +54,8 @@ class Job:
     finished_at: float | None = None
     file_path: Path | None = None
     saved: bool = False  # moved out of temp into the person's folder (nobody else will do it)
+    delivery: str | None = None  # "saved", "temp" (as configured) or "failed" (it stayed in temp)
+    expires_at: float | None = None  # when a file left in temp is deleted
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     future: Future | None = field(default=None, repr=False)
 
@@ -63,11 +67,14 @@ class Job:
         return {
             "status": self.status,
             "percent": self.percent,
+            "track": self.track,
             "speed": self.speed,
             "eta": self.eta,
             "filename": self.filename,
             "path": str(self.file_path) if self.file_path is not None else None,
             "saved": self.saved,
+            "delivery": self.delivery,
+            "expires_at": self.expires_at,
             "warning": self.warning,
             "error_code": self.error_code,
             "error_message": self.error_message,
@@ -156,12 +163,14 @@ class JobManager:
             created_at=self._clock(),
         )
         with self._lock:
+            if self._stop.is_set():
+                raise DownloadFailure(ErrorCode.CANCELLED)
             # Checked and inserted under one lock, so concurrent requests cannot overshoot the cap.
             if sum(1 for other in self._jobs.values() if other.active) >= self._max_queue:
                 raise DownloadFailure(ErrorCode.QUEUE_FULL)
             job.dir.mkdir(parents=True)
             self._jobs[job_id] = job
-        job.future = self._pool.submit(self._run, job)
+            job.future = self._pool.submit(self._run, job)
         return job
 
     def cancel(self, job_id: str) -> Job | None:
@@ -197,12 +206,14 @@ class JobManager:
             return self._jobs.get(job_id)
 
     def cleanup(self) -> int:
+        """Forget the jobs whose file in temp expired. A saved file never expires, so its record
+        stays: "Abrir carpeta" works for as long as sifón runs."""
         now = self._clock()
         with self._lock:
             expired_ids = [
                 job_id
                 for job_id, job in self._jobs.items()
-                if job.finished_at is not None and now - job.finished_at > self._ttl
+                if job.finished_at is not None and not job.saved and now - job.finished_at > self._ttl
             ]
             expired = [self._jobs.pop(job_id) for job_id in expired_ids]
         for job in expired:
@@ -247,9 +258,22 @@ class JobManager:
         except OSError:
             log.exception("could not write heartbeat")
 
-    def shutdown(self) -> None:
-        self._stop.set()
+    def shutdown(self, timeout: float = 10.0) -> None:
+        """Take no more jobs, cancel the ones there are and wait for them before deleting the folder.
+
+        A conversion or a copy cannot be interrupted: past `timeout` the folder is left in place
+        for the next start to sweep, rather than deleted under a worker that is using it.
+        """
+        with self._lock:
+            self._stop.set()
+            jobs = [job for job in self._jobs.values() if job.active]
+        for job in jobs:
+            job.cancel_event.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
+        _, running = wait([job.future for job in jobs if not job.future.done()], timeout)
+        if running:
+            log.warning("%d jobs still working at shutdown; their folder is left for the next start", len(running))
+            return
         shutil.rmtree(self._base, ignore_errors=True)
 
     def _run(self, job: Job) -> None:
@@ -282,14 +306,18 @@ class JobManager:
         `saved: false` with its temp path, so the page (or the person) can still take it.
         """
         if self._output_dir is None:
+            job.delivery = "temp"
             return path
         try:
             target = Path(self._deliver(path, self._output_dir))
         except OSError as exc:
             # Type name only: the message would carry the person's folder and user name.
             log.warning("job %s could not be saved into the output folder (%s)", job.id, type(exc).__name__)
+            job.delivery = "failed"
             return path
         job.saved = True
+        job.delivery = "saved"
+        self._discard(job.dir)
         return target
 
     def _check_limits(self, job: Job, data: dict) -> None:
@@ -312,6 +340,13 @@ class JobManager:
         if status == "downloading":
             self._check_limits(job, data)
             total = data.get("total_bytes") or data.get("total_bytes_estimate")
+            if data.get("filename") != job.part:  # the next track starts from zero
+                job.part = data.get("filename")
+                job.percent = 0.0
+                codecs = data.get("info_dict") or {}
+                job.track = (
+                    "audio" if codecs.get("vcodec") == "none" else "video" if codecs.get("acodec") == "none" else None
+                )
             if total:
                 percent = min(data.get("downloaded_bytes", 0) / total * 100.0, 99.9)
                 job.percent = max(job.percent, percent)
@@ -345,6 +380,8 @@ class JobManager:
             job.file_path = path
             job.filename = path.name
             job.percent = 100.0
+            if not job.saved:
+                job.expires_at = job.finished_at + self._ttl
         self._log(job, status)
         # Status flips last: anyone who sees "done"/"error" also sees a complete record and log line.
         job.status = status

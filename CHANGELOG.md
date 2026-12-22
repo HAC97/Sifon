@@ -4,6 +4,29 @@ Formato: [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versionado
 
 ## [Sin publicar]
 
+### Corregido
+
+- **El historial borrado ya no reaparece.** El servidor tiene la única copia de preferencias e historial, distingue «nunca guardado» de «vacío» y de «no se pudo leer», aplica el apagado y el vencimiento, y rechaza con `412` lo que escriba una ventana desactualizada (`ETag`/`If-Match`). Lo que quedó en `localStorage` se migra una sola vez y se borra. Dos ventanas ya no se pisan los cambios, y si algo no se pudo guardar la página lo dice y ofrece **Guardar ahora**.
+- **Dos descargas con el mismo nombre que terminan a la vez** ya no pueden quedar en la misma ruta, y una copia cortada a otra unidad no deja un archivo a medias con nombre definitivo.
+- **Cerrar sifón** desde la bandeja sale de verdad en vez de volver a esconder la ventana. Con descargas sin terminar pregunta si salir al terminar, cancelarlas y salir, o seguir. Al salir, sifón espera a los trabajos antes de borrar su carpeta temporal.
+- **Cancelar y reintentar enseguida** ya no recupera el intento anterior.
+- **Cambiar el enlace durante una búsqueda** descarta la respuesta vieja, y **Pegar** ya no arrastra el título y la página de una búsqueda anterior del botón de favoritos.
+- **Un corte con el servidor local no es una descarga fallida**: la tarjeta muestra *Reconectando…* y, si no vuelve, **Consultar de nuevo**, sin crear otra descarga.
+- **Si el archivo no se pudo guardar en tu carpeta** la tarjeta lo dice, con la hora límite y **Guardar una copia** (que en la ventana de sifón no hacía nada: WebView2 tenía las descargas apagadas). **Abrir carpeta** funciona más allá de los 30 minutos.
+- **MP4 o MKV también cuando el sitio entrega un archivo único**: se pasa al contenedor elegido sin recodificar; si no entra, queda el original con un aviso (`warning: "CONTAINER"`).
+
+### Cambiado
+
+- El progreso es por pista (*Descargando el video*, *Descargando el audio*), con el tiempo que falta; cuando no hay un total, la barra es indeterminada y el 100 % queda para el archivo terminado.
+- Con un resultado en pantalla, el encabezado y la miniatura se achican para que **Descargar** quede a la vista, con un resumen de la actividad al lado. Los errores de una descarga van en su tarjeta.
+- «Más opciones» muestra plegado lo que no está por defecto; un sitio recordado avisa antes de buscar qué se va a usar (solo audio, tu sesión) y se puede olvidar.
+- La pantalla inicial dice dónde se guarda y qué hacer si un sitio no funciona.
+- API: `GET /api/jobs/{id}` suma `track`, `delivery` y `expires_at`; `/api/health`, `output_dir`. `percent` ahora es de la pista en curso.
+
+### Pruebas
+
+- Cada prueba usa su propia carpeta de datos: ya no tocan el perfil de quien las corre. Las dos pruebas de avisos que comprobaban `window.Notification` ahora comprueban el aviso del servidor.
+
 ## [0.2.1] - 2026-12-14
 
 ### Agregado

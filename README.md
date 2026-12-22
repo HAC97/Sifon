@@ -169,7 +169,7 @@ Con el paquete de Windows, definilas como variables de entorno de tu usuario (*I
 | `SIFON_MAX_FILESIZE_MB` | 2048 | tamaño de cada archivo bajado; si lo supera se aborta (`TOO_LARGE`) |
 | `SIFON_MAX_DURATION_MIN` | 180 | duración del video; las transmisiones en vivo se rechazan (`TOO_LONG`) |
 | `SIFON_MIN_FREE_DISK_MB` | 1024 | espacio libre mínimo; por debajo no se acepta ni se sigue una descarga (`DISK_FULL`) |
-| `SIFON_TTL_MINUTES` | 30 | cuánto dura un archivo terminado antes de borrarse |
+| `SIFON_TTL_MINUTES` | 30 | cuánto dura un archivo terminado **que quedó en la carpeta temporal** antes de borrarse; lo guardado en tu carpeta no se borra |
 | `SIFON_MAX_MEMORY_MB` | 4096 | memoria máxima del servidor (Windows). Una página hostil que no termina nunca no puede agotar la RAM de tu equipo: la descarga falla en su lugar |
 
 ```powershell
@@ -184,8 +184,8 @@ En `cmd.exe`: `set SIFON_MAX_FILESIZE_MB=500` y después `run.cmd`. Un valor que
 Mientras se descarga y se convierte, sifón trabaja en una carpeta dentro de la carpeta temporal de Windows (`%TEMP%\sifon-<número>`). Al terminar, **mueve el archivo a tu carpeta de Descargas** (o a `SIFON_OUTPUT_DIR`, ver abajo): el navegador ya no baja ninguna copia y la tarjeta ofrece **Abrir carpeta**. Con `SIFON_OUTPUT_DIR=off` el archivo se queda en la carpeta temporal y el navegador baja la copia, como antes. sifón no guarda nada en la carpeta del proyecto. Se borra:
 
 - **de inmediato**, los archivos parciales de una descarga que falla o que cancelás;
-- **`SIFON_TTL_MINUTES` minutos (30 por defecto) después de terminar**, el archivo de una descarga completada (si querés bajarlo otra vez, hacelo antes);
-- **al cerrar la aplicación** con `Ctrl+C`, todo;
+- **`SIFON_TTL_MINUTES` minutos (30 por defecto) después de terminar**, el archivo de una descarga completada que quedó en la carpeta temporal (con `SIFON_OUTPUT_DIR=off`, o porque no se pudo guardar en tu carpeta). La tarjeta dice hasta qué hora está. **Lo que ya se movió a tu carpeta no se borra nunca**;
+- **al cerrar la aplicación**, toda la carpeta temporal: sifón cancela lo que esté en curso y espera unos segundos a que pare. Si una conversión no llega a cortarse, su carpeta queda para el próximo inicio;
 - **al iniciar de nuevo**, lo que haya dejado una ejecución anterior que se cortó sin cerrar bien (por ejemplo, si apagaste la compu), una vez que pasaron 10 minutos sin señal de vida de esa ejecución.
 
 `services\downloader\jobs.log` guarda una línea por descarga (fecha, modo, resultado, duración, código de error y solo el dominio del sitio, nunca la URL completa). Está ignorado por Git y podés borrarlo cuando quieras.
@@ -200,9 +200,16 @@ $env:SIFON_OUTPUT_DIR = "D:\Videos"
 
 Con `SIFON_OUTPUT_DIR=off` el archivo queda en la carpeta temporal y lo baja el navegador, como antes.
 
-El archivo guardado ya no se borra solo (`SIFON_TTL_MINUTES` solo se aplica a lo que queda en la carpeta temporal), y **Quitar** deja de borrarlo: es tuyo. Si el movimiento falla (carpeta de solo lectura, unidad desconectada), la descarga no se pierde: queda en la carpeta temporal y la tarjeta ofrece **Guardar otra vez**, como siempre.
+El archivo guardado ya no se borra solo (`SIFON_TTL_MINUTES` solo se aplica a lo que queda en la carpeta temporal), y **Quitar** deja de borrarlo: es tuyo. Si el movimiento falla (carpeta de solo lectura, unidad desconectada), la descarga no se pierde: queda en la carpeta temporal y la tarjeta avisa hasta qué hora podés usar **Guardar una copia**.
 
-**Preferencias e historial** se guardan en `%LOCALAPPDATA%\sifon\ui` (`prefs.json`, `history.json`), no en el navegador: sobreviven a que cambie el puerto y las ve cualquier ventana que uses para abrir sifón (la ventana de sifón o un navegador). El historial sigue siendo opcional (casilla **Guardar historial**). La copia que guarda la ventana de sifón vive en `%LOCALAPPDATA%\sifon\webview`; borrarla no toca la de `ui`.
+**Preferencias e historial** se guardan en `%LOCALAPPDATA%\sifon\ui` (`prefs.json`, `history.json`), no en el navegador: sobreviven a que cambie el puerto y las ve cualquier ventana que uses para abrir sifón (la ventana de sifón o un navegador). Es la única copia. Lo que una versión anterior haya dejado en el navegador se pasa a `ui` una sola vez, si ahí todavía no había nada, y se borra del navegador.
+
+El historial es opcional (casilla **Guardar historial**). Qué elimina cada acción:
+
+- **Borrar** en una entrada, esa entrada; **Borrar historial**, todas.
+- Desmarcar **Guardar historial**, todas, y deja de guardar.
+- **Olvidar después de**, las que pasaron el plazo: salen del disco la próxima vez que se abre la página.
+- Ninguna borra los archivos descargados.
 
 ## Actualizar yt-dlp
 
@@ -268,7 +275,7 @@ sifón **no envía datos tuyos a nadie** y no tiene telemetría ni cuentas.
 - Las descargas las hace tu computadora, directo a los sitios cuyos enlaces pegás.
 - El paquete de Windows consulta **una vez por día** `pypi.org` y `files.pythonhosted.org` para ver si hay una versión nueva de yt-dlp. Esa consulta no lleva ningún dato tuyo (PyPI ve tu dirección IP, como con cualquier descarga). Se apaga con la casilla de la ventana o con `SIFON_NO_AUTO_UPDATE=1`. El modo de código fuente no consulta nada por su cuenta.
 - Los registros (`%LOCALAPPDATA%\sifon\logs`, y `jobs.log`, que guarda solo el dominio de cada sitio, nunca el enlace completo) quedan en tu equipo. Podés borrarlos cuando quieras.
-- Las preferencias y el historial (si lo activás) se guardan en el almacenamiento local de tu navegador para `127.0.0.1`, nunca en el servidor ni fuera de tu equipo.
+- Las preferencias y el historial (si lo activás) los guarda sifón en `%LOCALAPPDATA%\sifon\ui`, en tu equipo, y nunca salen de ahí. El historial incluye los enlaces completos de lo que bajaste.
 - **Solo si lo pedís** (Usar mi sesión), sifón lee las cookies de tu perfil de Zen/Firefox para esa búsqueda o descarga. yt-dlp las manda únicamente a los sitios a los que pertenecen; sifón no las guarda ni las registra.
 - Con el botón de favoritos, la dirección de la página y los enlaces de video que encontró viajan solo de tu navegador a sifón en tu equipo; la página se manda como *Referer* únicamente al sitio del video elegido.
 - El instalador no se conecta a internet.

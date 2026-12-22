@@ -11,7 +11,7 @@ from yt_dlp.utils import DownloadError
 from app.browser_cookies import cookies_option, find_profile
 from app.errors import DownloadFailure, ErrorCode, map_error
 from app.formats import OUTTMPLS, ytdlp_options
-from app.mp4_repair import repair_mp4
+from app.mp4_repair import remux_to, repair_mp4
 from app.runtimes import js_runtimes_option
 
 _PARTIAL_SUFFIXES = (".part", ".ytdl", ".temp")
@@ -92,6 +92,7 @@ def run_download(
         if data.get("status") == "started":
             on_progress({"status": "processing"})
 
+    finished: list[str] = []  # where yt-dlp says it left the file
     watcher = _SkipWatcher()
     opts = ytdlp_options(
         job.mode,
@@ -110,6 +111,7 @@ def run_download(
         logger=watcher,
         referer=job.referer,
         cookies_from_browser=cookies_option(job.use_browser_cookies, profile_finder),
+        post_hook=finished.append,
     )
     try:
         with ytdlp_cls(opts) as ydl:
@@ -118,7 +120,15 @@ def run_download(
         raise DownloadFailure(map_error(str(error))) from error
     if rejected:
         raise DownloadFailure(ErrorCode.TOO_LONG)
-    output = find_output(job.dir)
+    output = Path(finished[-1]) if finished and Path(finished[-1]).is_file() else find_output(job.dir)
+    if job.mode == "video" and output.suffix.lower() != f".{job.container}":
+        # yt-dlp only applies the container when it merges two tracks, not to a single ready-made file.
+        on_progress({"status": "processing"})
+        remuxed = remux_to(output, job.container)
+        if remuxed is None:
+            on_progress({"status": "warning", "warning": "CONTAINER"})
+        else:
+            output = remuxed
     if job.mode == "video" and output.suffix.lower() == ".mp4":
         repair_mp4(output)
     if watcher.skipped:

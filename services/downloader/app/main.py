@@ -12,7 +12,7 @@ from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
 import yt_dlp.version
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -31,7 +31,7 @@ from app.jobs import ALIVE_FILE, JobManager
 from app.paths import SERVICE_DIR, data_dir, jobs_log_path, web_dir
 from app.runtimes import detect_js_runtime, js_runtimes_option
 from app.urlcheck import validate_url
-from app.user_state import StateStore, TooLarge
+from app.user_state import Conflict, StateStore, TooLarge
 from app.ytdlp_runner import run_download
 
 WEB_DIR = web_dir()
@@ -108,13 +108,18 @@ class JobCreated(BaseModel):
 
 class JobStatus(BaseModel):
     status: Literal["queued", "downloading", "processing", "done", "error", "cancelled"]
-    percent: float
+    percent: float = Field(description="Of the track being downloaded; 0 while its size is unknown")
+    track: Literal["video", "audio"] | None = Field(default=None, description="Track, when they come separately")
     speed: float | None = None
     eta: float | None = None
     filename: str | None = None
     path: str | None = Field(default=None, description="Absolute path of the finished file, wherever it is")
     saved: bool = Field(default=False, description="The file was moved into the output folder (nobody else will)")
-    warning: Literal["INCOMPLETE"] | None = None
+    delivery: Literal["saved", "temp", "failed"] | None = Field(
+        default=None, description="saved: in the output folder; temp: none configured; failed: it could not be moved there"
+    )
+    expires_at: float | None = Field(default=None, description="Unix time when a file left in temp is deleted")
+    warning: Literal["INCOMPLETE", "CONTAINER"] | None = None
     error_code: ErrorCode | None = None
     error_message: str | None = None
 
@@ -136,6 +141,7 @@ class HealthResponse(BaseModel):
     max_queue: int
     browser_session: str | None = Field(default=None, description="Browser whose session can be used, e.g. Zen")
     saves_to_disk: bool = Field(default=False, description="Finished files are moved to a folder of the user's own")
+    output_dir: str | None = Field(default=None, description="That folder")
 
 
 class ErrorBody(BaseModel):
@@ -358,6 +364,7 @@ def create_app(
             "max_queue": settings.max_queue,
             "browser_session": session.browser if (session := profile_finder()) else None,
             "saves_to_disk": manager.output_dir is not None,
+            "output_dir": str(manager.output_dir) if manager.output_dir is not None else None,
         }
 
     @app.post("/api/info", response_model=InfoResponse, responses={400: {"model": ErrorBody}})
@@ -456,29 +463,52 @@ def create_app(
         """Bring the window to the front. `ok: false` when there is no window to show."""
         return {"ok": bool(focuser is not None and focuser())}
 
-    @app.get("/api/prefs", response_model=dict[str, Any])
-    def get_prefs():
-        return state_store().get("prefs")
+    # Both documents travel with their revision as an ETag ("none" when never saved). A PUT with
+    # If-Match is refused with 412 when somebody else wrote in between.
+    state_responses = {
+        412: {"description": "It changed since it was read, or the history is off"},
+        413: {"description": "Document too large"},
+        503: {"description": "The document could not be read or written"},
+    }
 
-    @app.put("/api/prefs", response_model=ActionResponse, responses={413: {"description": "Document too large"}})
-    def put_prefs(prefs: dict[str, Any]):
+    def read_state(name: str, response: Response):
         try:
-            state_store().put("prefs", prefs)
+            value, revision = state_store().read(name)
+        except OSError as exc:
+            log.warning("could not read %s (%s)", name, type(exc).__name__)
+            raise HTTPException(status_code=503, detail=f"{name} unavailable") from None
+        response.headers["ETag"] = f'"{revision}"'
+        response.headers["Cache-Control"] = "no-store"
+        return value
+
+    def write_state(name: str, value, response: Response, if_match: str | None) -> dict:
+        try:
+            revision = state_store().put(name, value, if_match.strip('"') if if_match else None)
+        except Conflict:
+            raise HTTPException(status_code=412, detail=f"{name} changed") from None
         except TooLarge:
-            raise HTTPException(status_code=413, detail="prefs too large") from None
+            raise HTTPException(status_code=413, detail=f"{name} too large") from None
+        except OSError as exc:
+            log.warning("could not write %s (%s)", name, type(exc).__name__)
+            raise HTTPException(status_code=503, detail=f"{name} unavailable") from None
+        response.headers["ETag"] = f'"{revision}"'
         return {"ok": True}
 
-    @app.get("/api/history", response_model=list[dict[str, Any]])
-    def get_history():
-        return state_store().get("history")
+    @app.get("/api/prefs", response_model=dict[str, Any], responses={503: state_responses[503]})
+    def get_prefs(response: Response):
+        return read_state("prefs", response)
 
-    @app.put("/api/history", response_model=ActionResponse, responses={413: {"description": "Document too large"}})
-    def put_history(entries: list[dict[str, Any]]):
-        try:
-            state_store().put("history", entries)
-        except TooLarge:
-            raise HTTPException(status_code=413, detail="history too large") from None
-        return {"ok": True}
+    @app.put("/api/prefs", response_model=ActionResponse, responses=state_responses)
+    def put_prefs(prefs: dict[str, Any], response: Response, if_match: str | None = Header(default=None)):
+        return write_state("prefs", prefs, response, if_match)
+
+    @app.get("/api/history", response_model=list[dict[str, Any]], responses={503: state_responses[503]})
+    def get_history(response: Response):
+        return read_state("history", response)
+
+    @app.put("/api/history", response_model=ActionResponse, responses=state_responses)
+    def put_history(entries: list[dict[str, Any]], response: Response, if_match: str | None = Header(default=None)):
+        return write_state("history", entries, response, if_match)
 
     if serve_web and WEB_DIR.is_dir():
         app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")

@@ -24,8 +24,8 @@
       <span class="name">sifón</span>
     </header>
 
-    <h1>Sacá el video o el audio de cualquier enlace</h1>
-    <p class="sub">La app corre en tu compu y los archivos quedan ahí.</p>
+    <h1>Descargá video o audio</h1>
+    <p class="sub">Pegá el enlace de la página del video. <span id="where"></span> No todos los sitios funcionan: si el enlace falla, probá con «Mandar videos desde otras páginas», más abajo.</p>
 
     <form id="url-form" class="drop" autocomplete="off">
       <input id="url" type="url" placeholder="Pegá el enlace del video" required aria-label="Enlace del video">
@@ -37,6 +37,11 @@
       <button id="paste" class="btn ghost" type="button">Pegar</button>
       <button id="fetch" class="btn primary" type="submit">Buscar</button>
     </form>
+
+    <p id="site-note" class="site-note" hidden>
+      <span id="site-note-text"></span>
+      <button id="forget-site" class="btn ghost small" type="button">Olvidar este sitio</button>
+    </p>
 
     <p id="error" class="error" role="alert" hidden></p>
     <button id="with-session" class="btn ghost small session-retry" type="button" hidden>Probar con mi sesión de <span class="session-name">Zen</span></button>
@@ -51,10 +56,12 @@
     </section>
 
     <section id="card" class="card" aria-label="Video encontrado" hidden>
-      <img id="thumb" class="thumb" alt="" referrerpolicy="no-referrer" hidden>
-      <div class="meta">
-        <h2 id="title" tabindex="-1"></h2>
-        <p id="byline"></p>
+      <div class="result">
+        <img id="thumb" class="thumb" alt="" referrerpolicy="no-referrer" hidden>
+        <div class="meta">
+          <h2 id="title" tabindex="-1"></h2>
+          <p id="byline"></p>
+        </div>
       </div>
 
       <div id="playlist" class="playlist" hidden>
@@ -92,7 +99,7 @@
       </div>
 
       <details id="more" class="more">
-        <summary>Más opciones</summary>
+        <summary>Más opciones<span id="more-chosen"></span></summary>
         <div class="more-body">
           <label id="subs-opt" class="field" hidden>Subtítulos
             <select id="subtitles"></select>
@@ -114,6 +121,7 @@
       </details>
 
       <button id="download" class="btn primary wide" type="button">Descargar</button>
+      <a id="activity" class="activity" href="#downloads" hidden></a>
     </section>
 
     <section id="downloads" class="downloads" aria-labelledby="downloads-title" hidden>
@@ -136,11 +144,13 @@
           <div class="pct" aria-hidden="true"><span class="pct-num">0</span><small>%</small></div>
           <div class="state">
             <p class="status"></p>
-            <p class="detail" aria-hidden="true"></p>
+            <p class="detail"></p>
           </div>
         </div>
         <progress class="bar" max="100" value="0" aria-label="Progreso de la descarga"></progress>
+        <p class="job-note error" role="alert" hidden></p>
         <div class="job-actions">
+          <button class="btn ghost recheck" type="button" hidden>Consultar de nuevo</button>
           <button class="btn ghost cancel" type="button">Cancelar</button>
           <button class="btn ghost retry" type="button" hidden>Reintentar</button>
           <button class="btn ghost again" type="button" hidden>Guardar otra vez</button>
@@ -149,6 +159,11 @@
         </div>
       </li>
     </template>
+
+    <p id="unsaved" class="error" role="alert" hidden>
+      <span>Hay cambios sin guardar en tus preferencias o tu historial.</span>
+      <button id="save-now" class="btn ghost small" type="button">Guardar ahora</button>
+    </p>
 
     <section class="history" aria-labelledby="history-title">
       <div class="downloads-head">

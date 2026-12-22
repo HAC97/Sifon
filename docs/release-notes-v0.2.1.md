@@ -14,7 +14,7 @@ Desde los archivos de esta versión:
 
 ## Qué trae
 
-- **Ventana propia**: al abrir sifón aparece su ventana con la página adentro. Cerrarla la esconde en la bandeja (ícono cerca del reloj), donde se elige **Abrir sifón** o **Cerrar sifón**; abrir sifón de nuevo trae la ventana al frente. Si falta el runtime WebView2 de Edge (o con `--browser`), abre la página en el navegador y queda la ventana chica de control de siempre.
+- **Ventana propia**: al abrir sifón aparece su ventana con la página adentro. Cerrarla con la X la esconde en la bandeja (ícono cerca del reloj) y las descargas siguen; ahí se elige **Abrir sifón** o **Cerrar sifón**. Abrir sifón de nuevo trae la ventana al frente. Si falta el runtime WebView2 de Edge (o con `--browser`), abre la página en el navegador y queda la ventana chica de control de siempre.
 - **Descargas a tu carpeta de Descargas**: el archivo terminado se guarda ahí (o en `SIFON_OUTPUT_DIR`) y la página ofrece **Abrir carpeta**; ya no depende de que el navegador baje la copia.
 - **Avisos de Windows**: la casilla *Avisarme cuando terminen* hace que sifón muestre una notificación del sistema al terminar o fallar una descarga; un clic abre el archivo.
 - **Varias descargas a la vez** en una lista **Descargas**, con progreso, **Cancelar**, **Reintentar** y **Quitar**.
@@ -40,7 +40,8 @@ Todo el detalle está en [`CHANGELOG.md`](../CHANGELOG.md).
 
 - El instalador no está firmado (SmartScreen).
 - En la ventana de sifón no están los botones de *buscar actualización de yt-dlp* / *reiniciar para aplicar*: la actualización se aplica la próxima vez que abrís sifón y el aviso automático se apaga con `SIFON_NO_AUTO_UPDATE=1`.
-- Cerrar la ventana mientras hay descargas en curso las corta; la ventana todavía no pregunta si estás seguro.
+- **Cerrar sifón** desde la bandeja corta las descargas en curso sin preguntar, y es posible que en vez de salir solo esconda la ventana; en ese caso, terminá `sifon.exe` desde el Administrador de tareas. Corregido en el código para la próxima versión.
+- Si la bandeja no pudo iniciarse, cerrar la ventana con la X termina sifón y también corta las descargas.
 - Windows solo probado en Windows 11 Home; el runtime WebView2 es requisito para la ventana propia (sin él se usa el navegador).
 - Los problemas conocidos de 0.2.0 siguen vigentes: solo YouTube, SoundCloud, archive.org y Dailymotion probados; Vimeo pide inicio de sesión; sin autenticación (no exponer a internet).
 

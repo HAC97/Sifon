@@ -141,6 +141,18 @@
             "title": "Ok",
             "type": "boolean"
           },
+          "output_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "That folder",
+            "title": "Output Dir"
+          },
           "saves_to_disk": {
             "default": false,
             "description": "Finished files are moved to a folder of the user's own",
@@ -429,6 +441,23 @@
       },
       "JobStatus": {
         "properties": {
+          "delivery": {
+            "anyOf": [
+              {
+                "enum": [
+                  "saved",
+                  "temp",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "saved: in the output folder; temp: none configured; failed: it could not be moved there",
+            "title": "Delivery"
+          },
           "error_code": {
             "anyOf": [
               {
@@ -461,6 +490,18 @@
             ],
             "title": "Eta"
           },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix time when a file left in temp is deleted",
+            "title": "Expires At"
+          },
           "filename": {
             "anyOf": [
               {
@@ -485,6 +526,7 @@
             "title": "Path"
           },
           "percent": {
+            "description": "Of the track being downloaded; 0 while its size is unknown",
             "title": "Percent",
             "type": "number"
           },
@@ -517,10 +559,29 @@
             "title": "Status",
             "type": "string"
           },
+          "track": {
+            "anyOf": [
+              {
+                "enum": [
+                  "video",
+                  "audio"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Track, when they come separately",
+            "title": "Track"
+          },
           "warning": {
             "anyOf": [
               {
-                "const": "INCOMPLETE",
+                "enum": [
+                  "INCOMPLETE",
+                  "CONTAINER"
+                ],
                 "type": "string"
               },
               {
@@ -698,12 +759,33 @@
               }
             },
             "description": "Successful Response"
+          },
+          "503": {
+            "description": "The document could not be read or written"
           }
         },
         "summary": "Get History"
       },
       "put": {
         "operationId": "put_history_api_history_put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "if-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -730,6 +812,9 @@
             },
             "description": "Successful Response"
           },
+          "412": {
+            "description": "It changed since it was read, or the history is off"
+          },
           "413": {
             "description": "Document too large"
           },
@@ -742,6 +827,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "description": "The document could not be read or written"
           }
         },
         "summary": "Put History"
@@ -1097,12 +1185,33 @@
               }
             },
             "description": "Successful Response"
+          },
+          "503": {
+            "description": "The document could not be read or written"
           }
         },
         "summary": "Get Prefs"
       },
       "put": {
         "operationId": "put_prefs_api_prefs_put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "if-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1126,6 +1235,9 @@
             },
             "description": "Successful Response"
           },
+          "412": {
+            "description": "It changed since it was read, or the history is off"
+          },
           "413": {
             "description": "Document too large"
           },
@@ -1138,6 +1250,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "description": "The document could not be read or written"
           }
         },
         "summary": "Put Prefs"

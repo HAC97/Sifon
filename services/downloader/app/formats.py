@@ -82,6 +82,7 @@ def ytdlp_options(
     logger=None,
     referer: str | None = None,
     cookies_from_browser: tuple | None = None,
+    post_hook=None,
 ) -> dict:
     opts = {
         "outtmpl": outtmpl,
@@ -97,6 +98,8 @@ def ytdlp_options(
     }
     if postprocessor_hook is not None:
         opts["postprocessor_hooks"] = [postprocessor_hook]
+    if post_hook is not None:
+        opts["post_hooks"] = [post_hook]  # called with the final path, after every postprocessor
     if proxy:
         opts["proxy"] = proxy
     if match_filter is not None:

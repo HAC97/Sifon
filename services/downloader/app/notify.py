@@ -56,7 +56,11 @@ def listener(notifier: Callable | None, wants: Callable[[], bool]) -> Callable:
     """The JobManager hook: announce only when the page's "Avisarme cuando terminen" is on."""
 
     def on_finished(job) -> None:
-        if notifier is None or not wants():
+        try:
+            if notifier is None or not wants():
+                return
+        except OSError as exc:  # the preferences could not be read: nobody asked for a notice
+            log.warning("could not read the notification preference: %s", type(exc).__name__)
             return
         notifier(job)
 

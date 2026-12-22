@@ -69,3 +69,27 @@ def repair_mp4(path: Path, run=subprocess.run, ffmpeg: str = "ffmpeg") -> None:
         raise DownloadFailure(ErrorCode.UNKNOWN) from error
     finally:
         target.unlink(missing_ok=True)
+
+
+def remux_to(path: Path, container: str, run=subprocess.run, ffmpeg: str = "ffmpeg") -> Path | None:
+    """Put the same tracks in an mp4/mkv without re-encoding. None, with `path` untouched, when the
+    container cannot hold them (or there is no video track at all)."""
+    target = path.with_suffix(f".{container}")
+    temp = path.with_name(path.name + ".remux.part")
+    subtitles = ["-c:s", "mov_text"] if container == "mp4" else []
+    command = [
+        ffmpeg, "-v", "error", "-y", "-i", str(path),
+        "-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-c", "copy", *subtitles,
+        "-f", "matroska" if container == "mkv" else container, str(temp),
+    ]
+    try:
+        done = run(command, capture_output=True, timeout=_REMUX_TIMEOUT_S, creationflags=_NO_WINDOW)
+        if done.returncode != 0:
+            return None
+        os.replace(temp, target)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        temp.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+    return target

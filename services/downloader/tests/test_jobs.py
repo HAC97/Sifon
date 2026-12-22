@@ -248,6 +248,7 @@ def test_snapshot_says_where_the_file_is_and_whether_it_was_saved(make_manager, 
 
     snap = job.snapshot()
     assert snap["saved"] is True
+    assert snap["delivery"] == "saved" and snap["expires_at"] is None
     assert snap["path"] == str(tmp_path / "descargas" / "out.mp4")
 
 
@@ -260,6 +261,8 @@ def test_a_file_that_cannot_be_moved_stays_in_temp_and_says_so(make_manager, tmp
 
     snap = job.snapshot()
     assert snap["saved"] is False
+    assert snap["delivery"] == "failed"
+    assert snap["expires_at"] == job.finished_at + 1800
     assert snap["path"] == str(job.dir / "out.mp4")
     assert (job.dir / "out.mp4").read_bytes() == b"x"
 
@@ -271,7 +274,8 @@ def test_the_saved_copy_survives_the_ttl_cleanup(make_manager, tmp_path):
     wait_for(lambda: job.status == "done")
 
     clock.t += 101
-    assert manager.cleanup() == 1
+    assert manager.cleanup() == 0  # its record stays too: "Abrir carpeta" keeps working
+    assert manager.get(job.id) is job
     assert not job.dir.exists()
     assert job.file_path.read_bytes() == b"x"
 
@@ -287,3 +291,61 @@ def test_discarding_a_saved_job_leaves_the_person_s_file_alone(make_manager, tmp
     assert not job.dir.exists()
     assert job.file_path.read_bytes() == b"x"
 
+
+# --- tracks and shutdown --------------------------------------------------------------------------
+
+
+def test_each_track_counts_from_zero(make_manager):
+    seen = []
+
+    def runner(job, on_progress):
+        for name, codecs, done in (("v.mp4", {"acodec": "none"}, 99), ("a.m4a", {"vcodec": "none"}, 5)):
+            on_progress({"status": "downloading", "filename": name, "info_dict": codecs,
+                         "downloaded_bytes": done, "total_bytes": 100})
+            seen.append((job.track, job.percent))
+        return ok_runner(job, on_progress)
+
+    job = make_manager(runner).create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "done")
+    assert seen == [("video", 99.0), ("audio", 5.0)]
+
+
+def test_shutdown_cancels_and_waits_before_deleting_the_folder(tmp_path):
+    folder_was_there = []
+
+    def runner(job, on_progress):
+        try:
+            while True:
+                on_progress({"status": "downloading"})
+                time.sleep(0.01)
+        finally:
+            time.sleep(0.1)
+            folder_was_there.append(job.dir.is_dir())
+
+    manager = JobManager(tmp_path / "base", runner, max_workers=1)
+    running = manager.create("https://example.com/v", "video")
+    manager.create("https://example.com/w", "video")
+    wait_for(lambda: running.status == "downloading")
+    manager.shutdown()
+    assert folder_was_there == [True] and running.status == "cancelled"
+    assert not manager.base_dir.exists()
+    with pytest.raises(DownloadFailure):
+        manager.create("https://example.com/x", "video")
+
+
+def test_shutdown_leaves_the_folder_of_a_job_that_cannot_stop(tmp_path):
+    release = threading.Event()
+
+    def runner(job, on_progress):
+        release.wait(5)
+        return ok_runner(job, on_progress)
+
+    manager = JobManager(tmp_path / "base", runner)
+    job = manager.create("https://example.com/v", "video")
+    wait_for(lambda: job.status == "downloading")
+    manager.shutdown(timeout=0.05)
+    try:
+        assert job.dir.is_dir()
+    finally:
+        release.set()
+    job.future.result(5)

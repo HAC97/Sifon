@@ -10,10 +10,12 @@ Everything here is thin on purpose: what the window asks pywebview for is checke
 """
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import logging
 import sys
 import threading
+import time
 from pathlib import Path
 
 from app import paths, tray
@@ -24,6 +26,7 @@ log = logging.getLogger("sifon.window")
 APP_TITLE = "sifón"
 WEBVIEW2_CLIENT = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 FOCUS_INTERVAL = 0.3
+IDLE_INTERVAL = 1.0
 
 
 def available() -> bool:
@@ -97,6 +100,71 @@ def _show_again(window) -> None:
         log.warning("could not bring the window back: %s", type(exc).__name__)
 
 
+def ask_quit(count: int) -> str:
+    """What to do with the downloads that are left: "stay", "wait" (quit when they end) or "now"."""
+    if sys.platform != "win32":
+        return "now"
+    text = (
+        f"Descargas sin terminar: {count}.\n\n"
+        "Sí: salir cuando terminen.\nNo: cancelarlas y salir ahora.\nCancelar: seguir descargando."
+    )
+    # MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3 | MB_SETFOREGROUND | MB_TOPMOST
+    answer = ctypes.windll.user32.MessageBoxW(None, text, "Cerrar sifón", 0x3 | 0x30 | 0x200 | 0x10000 | 0x40000)
+    return {6: "wait", 7: "now"}.get(answer, "stay")
+
+
+class Quit:
+    """Leaving sifón for good, as opposed to hiding the window: asks first when it would cut downloads."""
+
+    def __init__(self, window, active_jobs, ask=ask_quit, interval: float = IDLE_INTERVAL):
+        self._window = window
+        self._active_jobs = active_jobs
+        self._ask = ask
+        self._interval = interval
+        self._asking = threading.Lock()
+        self._when_idle = threading.Event()
+        self.leaving = False  # the closing event of the window lets go once this is set
+
+    def unfinished(self) -> int:
+        """Downloads on the server plus the ones the page has not been able to send yet."""
+        try:
+            waiting = int(self._window.evaluate_js("waiting.length") or 0)
+        except Exception as exc:  # noqa: BLE001 -- a page that does not answer must not block the exit
+            log.warning("could not ask the page for its queue: %s", type(exc).__name__)
+            waiting = 0
+        return waiting + self._active_jobs()
+
+    def request(self) -> None:
+        """From the tray's or the window's thread, neither of which may block: the work goes aside."""
+        threading.Thread(target=self._run, daemon=True, name="sifon-quit").start()
+
+    def _run(self) -> None:
+        if not self._asking.acquire(blocking=False):
+            return  # the question is already on screen
+        try:
+            count = self.unfinished()
+            answer = self._ask(count) if count else "now"
+            already_waiting = self._when_idle.is_set()
+            if answer == "wait":
+                self._when_idle.set()
+            else:
+                self._when_idle.clear()
+        finally:
+            self._asking.release()
+        if answer == "now":
+            self._leave()
+        elif answer == "wait" and not already_waiting:
+            while self._when_idle.is_set():
+                if self.unfinished() == 0:
+                    self._leave()
+                    return
+                time.sleep(self._interval)
+
+    def _leave(self) -> None:
+        self.leaving = True
+        self._window.destroy()
+
+
 def show(desktop) -> None:
     """The page in sifón's own window. Returns when sifón is closed for good.
 
@@ -105,6 +173,7 @@ def show(desktop) -> None:
     """
     import webview
 
+    webview.settings["ALLOW_DOWNLOADS"] = True  # "Guardar una copia" does nothing otherwise
     window = webview.create_window(
         APP_TITLE, desktop.url, width=1100, height=780, min_size=(760, 540),
         text_select=True,  # titles and errors are worth copying
@@ -117,14 +186,18 @@ def show(desktop) -> None:
         watcher = threading.Thread(
             target=serve_focus_requests, args=(window, focuser, stop), daemon=True, name="sifon-focus",
         )
-    tray_icon = Tray(on_open=lambda: _show_again(window), on_quit=window.destroy, image=tray.icon_image(icon_file()))
+    leave = Quit(window, desktop.server.active_jobs)
+    tray_icon = Tray(on_open=lambda: _show_again(window), on_quit=leave.request, image=tray.icon_image(icon_file()))
     tray_icon.start()
 
     def on_closing():
+        if leave.leaving:
+            return True  # destroy() raises this same event
         if tray_icon.started:
-            window.hide()
-            return False  # cancel: sifón keeps running behind the tray icon
-        return True
+            window.hide()  # sifón keeps running behind the tray icon
+        else:
+            leave.request()
+        return False
 
     window.events.closing += on_closing
     try:

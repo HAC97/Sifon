@@ -12,8 +12,9 @@ function showError(message) {
   show(el, Boolean(message));
 }
 
-// A failed request carries the server's error code (QUEUE_FULL, ...) next to the message.
-async function api(path, options) {
+// A failed request carries the HTTP status (none when the server did not answer) and the server's
+// error code (QUEUE_FULL, ...) next to the message.
+async function request(path, options) {
   let res;
   try {
     res = await fetch(path, options);
@@ -29,22 +30,19 @@ async function api(path, options) {
   if (!res.ok) {
     const error = new Error((body && body.error_message) || "La solicitud no es válida.");
     error.code = body && body.error_code;
+    error.status = res.status;
     throw error;
   }
-  return body;
+  return { body, revision: res.headers.get("ETag") };
+}
+
+async function api(path, options) {
+  return (await request(path, options)).body;
 }
 
 function postJson(path, data) {
   return api(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
-}
-
-function putJson(path, data) {
-  return api(path, {
-    method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
@@ -94,67 +92,125 @@ function languageLabel(code) {
 }
 
 // --- preferences ----------------------------------------------------------------------------
-// Kept in this browser only (localStorage) and written only when a download starts: looking at
-// the options without downloading changes nothing.
+// The server's data folder is where preferences and history live. This page keeps a copy in memory
+// with the revision it read: a change is painted at once and sent in order, and when another window
+// wrote in between (412) both documents are read again and the change is applied to the new ones.
+// Preferences are written only when a download starts: looking at the options changes nothing.
 
-const PREFS_KEY = "sifon.prefs";
+const PREFS_KEY = "sifon.prefs"; // localStorage of the versions that kept them in the browser
+const HISTORY_KEY = "sifon.history";
 const MAX_SITES = 200;
+const MAX_STATE_BYTES = 512 * 1024; // the server refuses a bigger document (413)
+const NEVER_SAVED = '"none"';
+
+const docs = {
+  prefs: { value: {}, revision: null, pending: [] },
+  history: { value: [], revision: null, pending: [] },
+};
+let writing = Promise.resolve();
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function loadPrefs() {
-  try {
-    const prefs = JSON.parse(localStorage.getItem(PREFS_KEY));
-    if (isPlainObject(prefs)) return prefs;
-  } catch {
-    // unreadable or blocked storage: start from the defaults
+  return docs.prefs.value;
+}
+
+async function readDoc(name) {
+  const doc = docs[name];
+  const { body, revision } = await request(`/api/${name}`);
+  doc.revision = revision;
+  doc.value = doc.pending.reduce((value, change) => change(value), body);
+}
+
+async function writeDoc(name) {
+  const doc = docs[name];
+  for (let attempt = 0; doc.pending.length && attempt < 5; attempt += 1) {
+    if (doc.revision === null) await readDoc(name); // it could not be read before: never write blind
+    const sent = doc.pending.length;
+    const body = JSON.stringify(doc.value);
+    try {
+      const answer = await request(`/api/${name}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "If-Match": doc.revision },
+        body,
+        keepalive: body.length < 20000, // finishes even if the page is closed (64 KB is the browser's limit)
+      });
+      doc.revision = answer.revision;
+      doc.pending.splice(0, sent);
+    } catch (error) {
+      if (error.status !== 412) throw error;
+      await readDoc("prefs"); // first: whether there is a history at all depends on them
+      await readDoc("history");
+      applyNotifyPref();
+      renderHistory();
+    }
   }
-  return {};
+  if (doc.pending.length) throw new Error("Otra ventana está guardando a la vez.");
+}
+
+function flushState() {
+  writing = writing.then(async () => {
+    try {
+      for (const name of ["prefs", "history"]) await writeDoc(name);
+      show($("unsaved"), false);
+      return true;
+    } catch {
+      show($("unsaved"), true);
+      return false;
+    }
+  });
+  return writing;
+}
+
+// `change` takes the document and returns the new one. It can run again over a newer version.
+// Resolves to whether the server has it.
+function updateDoc(name, change) {
+  docs[name].pending.push(change);
+  docs[name].value = change(docs[name].value);
+  return flushState();
 }
 
 function savePrefs(changes) {
-  const prefs = { ...loadPrefs(), ...changes };
-  try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // storage full or disabled: preferences are a convenience, the download goes on
-  }
-  // The server keeps its own copy: localStorage belongs to the origin, port included.
-  putJson("/api/prefs", prefs).catch(() => {});
+  return updateDoc("prefs", (prefs) => ({ ...prefs, ...(typeof changes === "function" ? changes(prefs) : changes) }));
 }
 
-// The server's data folder is where they really live; localStorage stays as the copy that lets
-// the page use them before the round trip. A server that has nothing yet (first run, or the
-// update that added this) gets what this browser already had, so nothing is lost on the way.
-async function syncState() {
-  let remotePrefs;
-  let remoteHistory;
+function readOldCopy(key) {
   try {
-    [remotePrefs, remoteHistory] = await Promise.all([api("/api/prefs"), api("/api/history")]);
+    return JSON.parse(localStorage.getItem(key));
   } catch {
-    return; // an older server without these endpoints: localStorage alone, as before
+    return null; // unreadable or blocked storage: nothing to bring over
   }
-  if (isPlainObject(remotePrefs) && Object.keys(remotePrefs).length) {
-    try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify(remotePrefs));
-    } catch {
-      // blocked storage: the page still works from the server's copy through syncState
-    }
-  } else {
-    const local = loadPrefs();
-    if (Object.keys(local).length) putJson("/api/prefs", local).catch(() => {});
+}
+
+// Reads the server's copy. What an older version left in this browser is brought over only into
+// documents that were never saved, and then dropped: an old copy must not bring back a deleted history.
+async function syncState() {
+  try {
+    await readDoc("prefs");
+    await readDoc("history");
+  } catch {
+    showError("No se pudieron leer tus preferencias ni el historial. Recargá la página para probar de nuevo.");
+    return;
   }
-  if (Array.isArray(remoteHistory) && remoteHistory.length) {
-    try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(remoteHistory));
-    } catch {
-      // blocked storage
-    }
-  } else {
-    const local = loadHistory();
-    if (local.length) putJson("/api/history", local).catch(() => {});
+  const oldPrefs = readOldCopy(PREFS_KEY);
+  const oldHistory = readOldCopy(HISTORY_KEY);
+  // Read before the preferences are saved: saving them with the history off marks it as emptied.
+  const migrateHistory = docs.history.revision === NEVER_SAVED && Array.isArray(oldHistory);
+  let saved = true;
+  if (docs.prefs.revision === NEVER_SAVED && isPlainObject(oldPrefs)) {
+    saved = await updateDoc("prefs", (prefs) => (docs.prefs.revision === NEVER_SAVED ? oldPrefs : prefs));
+  }
+  if (saved && migrateHistory && historyOn()) {
+    saved = await updateDoc("history", (entries) => (docs.history.revision === NEVER_SAVED ? cleanHistory(oldHistory) : entries));
+  }
+  if (!saved) return; // still in localStorage: the next start tries again
+  try {
+    localStorage.removeItem(PREFS_KEY);
+    localStorage.removeItem(HISTORY_KEY);
+  } catch {
+    // blocked storage: there was nothing to remove
   }
 }
 
@@ -166,8 +222,8 @@ function siteOf(url) {
   }
 }
 
-function savedSites() {
-  const sites = loadPrefs().sites;
+function savedSites(prefs = loadPrefs()) {
+  const sites = prefs.sites;
   return isPlainObject(sites) ? sites : {};
 }
 
@@ -211,22 +267,8 @@ function applyPrefs(heights) {
 }
 
 function rememberChoice(url, choice) {
-  const changes = { name_template: choice.name_template, gentle: choice.gentle };
   const site = siteOf(url);
-  if (site) {
-    const sites = { ...savedSites() };
-    delete sites[site]; // inserted again at the end: the oldest sites are the first to go
-    sites[site] = choice.mode;
-    const names = Object.keys(sites);
-    for (const name of names.slice(0, Math.max(0, names.length - MAX_SITES))) delete sites[name];
-    changes.sites = sites;
-  }
-  if (site && sessionBrowser) {
-    // Sites where the person chose to use their browser session; next time it is used from the search on.
-    const sessionSites = savedSessionSites().filter((name) => name !== site);
-    if (choice.use_browser_cookies) sessionSites.push(site);
-    changes.session_sites = sessionSites.slice(-MAX_SITES);
-  }
+  const changes = { name_template: choice.name_template, gentle: choice.gentle };
   if (choice.mode === "audio") {
     changes.audio_format = choice.audio_format;
   } else {
@@ -236,7 +278,59 @@ function rememberChoice(url, choice) {
   // A language is only remembered when there was a choice to make ("" = none / the default).
   if (!$("subs-opt").hidden) changes.subtitles = choice.subtitles || "";
   if (!$("lang-opt").hidden) changes.audio_lang = choice.audio_lang || "";
-  savePrefs(changes);
+  savePrefs((prefs) => {
+    if (!site) return changes;
+    const sites = { ...savedSites(prefs) };
+    delete sites[site]; // inserted again at the end: the oldest sites are the first to go
+    sites[site] = choice.mode;
+    const names = Object.keys(sites);
+    for (const name of names.slice(0, Math.max(0, names.length - MAX_SITES))) delete sites[name];
+    if (!sessionBrowser) return { ...changes, sites };
+    // Sites where the person chose to use their browser session; next time it is used from the search on.
+    const sessionSites = savedSessionSites(prefs).filter((name) => name !== site);
+    if (choice.use_browser_cookies) sessionSites.push(site);
+    return { ...changes, sites, session_sites: sessionSites.slice(-MAX_SITES) };
+  });
+  syncSiteNote();
+}
+
+// What sifón will do by itself on the site of the link in the field, before searching.
+function noteSite() {
+  return current ? siteOf(pageUrl()) : siteOf(source ? source.referer : $("url").value.trim());
+}
+
+function syncSiteNote() {
+  const site = noteSite();
+  const parts = [];
+  if (site && savedSites()[site] === "audio") parts.push("solo audio");
+  if (site && sessionBrowser && savedSessionSites().includes(site)) parts.push(`tu sesión de ${sessionBrowser}`);
+  $("site-note-text").textContent = parts.length ? `En ${site} se usa ${parts.join(" y ")}.` : "";
+  show($("site-note"), parts.length > 0);
+}
+
+function forgetSite() {
+  const site = noteSite();
+  savePrefs((prefs) => {
+    const sites = { ...savedSites(prefs) };
+    delete sites[site];
+    return { sites, session_sites: savedSessionSites(prefs).filter((name) => name !== site) };
+  });
+  $("use-session").checked = false;
+  syncMoreSummary();
+  syncSiteNote();
+  announce(`${site} olvidado`);
+  if (focusLost()) $(locked ? "title" : "url").focus();
+}
+
+// "Más opciones" is folded: say outside what it holds that is not the default.
+function syncMoreSummary() {
+  const parts = [];
+  if (!$("subs-opt").hidden && $("subtitles").value) parts.push(`subtítulos en ${languageLabel($("subtitles").value)}`);
+  if (!$("lang-opt").hidden && $("audio-lang").value) parts.push(`audio en ${languageLabel($("audio-lang").value)}`);
+  if ($("name-template").value !== "title_id") parts.push(TEMPLATE_NAMES[$("name-template").value]);
+  if ($("gentle").checked) parts.push("modo suave");
+  if (sessionBrowser && $("use-session").checked) parts.push("con tu sesión");
+  $("more-chosen").textContent = parts.length ? `: ${parts.join(", ")}` : "";
 }
 
 // --- search ---------------------------------------------------------------------------------
@@ -244,6 +338,7 @@ function rememberChoice(url, choice) {
 const PLAYLIST_HEIGHTS = [2160, 1440, 1080, 720, 480, 360];
 
 let searching = false;
+let searchId = 0; // an answer that is not for the last search is dropped
 let running = 0; // downloads in the list that have not ended yet
 let locked = false;
 let current = null; // what the card shows: the /api/info answer plus the link it came from
@@ -256,8 +351,8 @@ function pageUrl() {
   return current.source ? current.source.referer : current.url;
 }
 
-function savedSessionSites() {
-  const sites = loadPrefs().session_sites;
+function savedSessionSites(prefs = loadPrefs()) {
+  const sites = prefs.session_sites;
   return Array.isArray(sites) ? sites.filter((site) => typeof site === "string") : [];
 }
 
@@ -270,7 +365,14 @@ function setSearching(on) {
   searching = on;
   $("fetch").disabled = on;
   $("paste").disabled = on;
+  $("fetch").textContent = on ? "Buscando…" : "Buscar";
   syncBusy();
+}
+
+// The link changed under a running search: its answer is about another video.
+function dropSearch() {
+  searchId += 1;
+  if (searching) setSearching(false);
 }
 
 function selectedMode() {
@@ -284,6 +386,7 @@ function syncModeOptions() {
   show($("audio-opt"), audio);
   show($("subs-opt"), video && !audio && $("subtitles").options.length > 1);
   show($("lang-opt"), video && $("audio-lang").options.length > 2);
+  syncMoreSummary();
 }
 
 // Once the video is found the link is fixed and the x is the only way to start over.
@@ -291,6 +394,7 @@ function setLocked(on) {
   locked = on;
   $("url").readOnly = on;
   $("url-form").classList.toggle("locked", on);
+  document.body.classList.toggle("found", on); // the header shrinks so that Descargar fits on screen
   show($("paste"), !on);
   show($("fetch"), !on);
   show($("clear"), on);
@@ -310,6 +414,7 @@ function resetToSearch() {
   $("audio-format").value = "mp3";
   $("container").value = "mp4";
   syncModeOptions();
+  syncSiteNote();
   $("url").focus();
 }
 
@@ -362,7 +467,7 @@ function renderEntries(entries) {
   );
 }
 
-function renderInfo(info, url, usedSession) {
+function renderInfo(info, url, source, usedSession) {
   current = { ...info, url, source, usedSession };
   const playlist = info.kind === "playlist";
   $("card").setAttribute("aria-label", playlist ? "Lista encontrada" : "Video encontrado");
@@ -403,12 +508,13 @@ function renderInfo(info, url, usedSession) {
     $("download").textContent = "Descargar";
     $("download").disabled = false;
   }
-  applyPrefs(heights);
-  show($("session-opt"), Boolean(sessionBrowser));
   $("use-session").checked = usedSession;
+  show($("session-opt"), Boolean(sessionBrowser));
+  applyPrefs(heights);
 
   show($("card"), true);
   setLocked(true);
+  syncSiteNote();
   // Search and Paste just disappeared. Landing on the title also makes a screen reader read
   // the result, which otherwise appears without any announcement.
   $("title").focus();
@@ -433,7 +539,9 @@ function currentChoice() {
 // --- downloads list -------------------------------------------------------------------------
 
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-const waiting = []; // cards whose job the server could not take yet (QUEUE_FULL), in order
+const views = new Set(); // every card in the list
+// {view, attempt}: cards the server has not taken yet, in order. app_window.py reads its length.
+const waiting = [];
 
 // One live region for every download, written only when one starts or ends: several downloads
 // at once must not talk over each other once per second.
@@ -463,11 +571,36 @@ function setPercent(view, target, instant) {
   view.tween = requestAnimationFrame(step);
 }
 
+// `percent` null: something is going on, but nobody knows how much is left.
 function setProgress(view, percent, text, detail = "", instant = false) {
-  view.bar.value = percent;
-  setPercent(view, percent, instant);
+  show(view.readout, percent !== null);
+  if (percent === null) {
+    view.bar.removeAttribute("value");
+    setPercent(view, 0, true);
+  } else {
+    view.bar.value = percent;
+    setPercent(view, percent, instant);
+  }
   view.status.textContent = text;
   view.detail.textContent = detail;
+}
+
+// A problem with one download is told in its card, next to the button that fixes it.
+function setNote(view, message) {
+  view.note.textContent = message;
+  show(view.note, Boolean(message));
+}
+
+// "2 en curso, 8 en cola, 3 pendientes", next to Descargar: the list itself may be off screen.
+function syncActivity() {
+  const count = { running: 0, queued: 0, waiting: 0 };
+  for (const view of views) if (!view.ended) count[view.id === null ? "waiting" : view.queued ? "queued" : "running"] += 1;
+  const parts = [];
+  if (count.running) parts.push(`${count.running} en curso`);
+  if (count.queued) parts.push(`${count.queued} en cola`);
+  if (count.waiting) parts.push(count.waiting === 1 ? "1 pendiente" : `${count.waiting} pendientes`);
+  $("activity").textContent = `Descargas: ${parts.join(", ")}`;
+  show($("activity"), parts.length > 0);
 }
 
 const TEMPLATE_NAMES = { title_id: "Título [id]", title: "Título", uploader_title: "Autor - Título", date_title: "Fecha Título" };
@@ -504,10 +637,12 @@ function folderOf(path) {
 // The server saved the file itself: show it in the file manager instead of asking for a copy.
 async function revealJob(view) {
   if (view.id === null) return;
+  setNote(view, "");
   try {
     await api(`/api/jobs/${view.id}/reveal`, { method: "POST" });
   } catch (error) {
-    showError(error.message);
+    const gone = error.status === 404 || error.status === 409;
+    setNote(view, gone ? "El archivo ya no está en esa carpeta: se movió o se borró." : error.message);
   }
 }
 
@@ -528,12 +663,17 @@ function addJobView(url, title, choice, source = null) {
     title,
     choice,
     source,
+    attempt: 0, // every (re)start is a new one: late answers of the previous are ignored
+    queued: false,
     ended: true,
     item,
+    readout: part("pct"),
     pct: part("pct-num"),
     bar: part("bar"),
     status: part("status"),
     detail: part("detail"),
+    note: part("job-note"),
+    recheck: part("recheck"),
     cancel: part("cancel"),
     retry: part("retry"),
     again: part("again"),
@@ -548,28 +688,35 @@ function addJobView(url, title, choice, source = null) {
   // Several downloads mean several "Cancelar": each button says which one it is.
   view.bar.setAttribute("aria-label", `Progreso de ${title}`);
   view.cancel.setAttribute("aria-label", `Cancelar la descarga de ${title}`);
+  view.recheck.setAttribute("aria-label", `Consultar de nuevo la descarga de ${title}`);
   view.retry.setAttribute("aria-label", `Reintentar la descarga de ${title}`);
   view.again.setAttribute("aria-label", `Guardar otra vez ${title}`);
   view.reveal.setAttribute("aria-label", `Abrir la carpeta de ${title}`);
   view.remove.setAttribute("aria-label", `Quitar ${title} de la lista`);
   view.cancel.addEventListener("click", () => cancelJob(view));
+  view.recheck.addEventListener("click", () => recheck(view));
   view.retry.addEventListener("click", () => restart(view));
   view.again.addEventListener("click", () => triggerDownload(view.id));
   view.reveal.addEventListener("click", () => revealJob(view));
   view.remove.addEventListener("click", () => removeJobView(view));
   $("jobs").prepend(item); // newest first, next to the card it came from
+  views.add(view);
   show($("downloads"), true);
   return view;
 }
 
 // (Re)starts a card: it waits in line until the server takes the job.
 function enqueue(view) {
+  view.attempt += 1;
   view.ended = false;
+  view.queued = false;
   view.saved = false;
   view.id = null;
   delete view.item.dataset.job;
   view.item.classList.remove("done", "failed", "warned");
+  setNote(view, "");
   show(view.cancel, true);
+  show(view.recheck, false);
   show(view.retry, false);
   show(view.again, false);
   show(view.reveal, false);
@@ -577,7 +724,8 @@ function enqueue(view) {
   setProgress(view, 0, "Preparando…", "", true);
   running += 1;
   syncBusy();
-  waiting.push(view);
+  waiting.push({ view, attempt: view.attempt });
+  syncActivity();
   pumpQueue();
 }
 
@@ -597,6 +745,7 @@ function restart(view) {
 function settle(view, outcome) {
   const saved = outcome === "done" && view.saved;
   show(view.cancel, false);
+  show(view.recheck, false);
   show(view.again, outcome === "done" && !saved);
   show(view.reveal, saved);
   show(view.retry, outcome !== "done");
@@ -610,14 +759,14 @@ function endView(view, outcome, filename = null) {
   view.ended = true;
   running -= 1;
   syncBusy();
+  syncActivity();
   settle(view, outcome);
   if (outcome !== "cancelled") recordHistory(view, outcome, filename);
   pumpQueue();
 }
 
 function failView(view, message) {
-  view.status.textContent = message;
-  view.detail.textContent = "";
+  setProgress(view, view.shown, message, "", true); // where it stopped
   view.item.classList.add("failed");
   announce(`Falló la descarga de ${view.title}: ${message}`);
   endView(view, "error");
@@ -625,39 +774,51 @@ function failView(view, message) {
 
 let pumping = false;
 
-function unqueue(view) {
-  const index = waiting.indexOf(view);
+function unqueue(entry) {
+  const index = waiting.indexOf(entry);
   if (index !== -1) waiting.splice(index, 1);
 }
 
+function paintWaiting() {
+  waiting.forEach(({ view }, index) => {
+    setProgress(view, 0, "Esperando lugar…", `Lugar ${index + 1} de la fila. Empieza cuando termine otra descarga.`, true);
+  });
+}
+
 // Sends waiting cards to the server in order, until it says the queue is full again.
-// A card can be cancelled while its request is on the way, so it is taken out by identity.
+// A card can be cancelled, and even started again, while its request is on the way.
 async function pumpQueue() {
   if (pumping) return;
   pumping = true;
   try {
     while (waiting.length) {
-      const view = waiting[0];
+      const entry = waiting[0];
+      const { view, attempt } = entry;
+      const stale = () => view.ended || view.attempt !== attempt;
       try {
         const payload = { url: view.url, ...sourceFields(view.source), ...view.choice };
         const { job_id: jobId } = await postJson("/api/jobs", payload);
-        unqueue(view);
-        if (view.ended) {
-          // cancelled while the request was on its way: drop the job it created
-          api(`/api/jobs/${jobId}`, { method: "DELETE" }).catch(() => {});
+        unqueue(entry);
+        if (stale()) {
+          api(`/api/jobs/${jobId}`, { method: "DELETE" }).catch(() => {}); // nobody wants the job it created
           continue;
         }
         view.id = jobId;
         view.item.dataset.job = jobId;
+        view.queued = true;
         setProgress(view, 0, "En cola…", "", true);
+        syncActivity();
         watchJob(view);
       } catch (error) {
-        if (view.ended) continue; // cancelled meanwhile, already out of the line
+        if (stale()) {
+          unqueue(entry);
+          continue;
+        }
         if (error.code === "QUEUE_FULL") {
-          setProgress(view, 0, "Esperando lugar…", "Empieza cuando termine otra descarga.", true);
+          paintWaiting();
           break; // a job that ends calls pumpQueue again
         }
-        unqueue(view);
+        unqueue(entry);
         failView(view, error.message);
       }
     }
@@ -675,57 +836,116 @@ setInterval(() => {
 // app window and in a browser alike, and the person grants no permission per browser profile.
 async function watchJob(view) {
   const jobId = view.id;
-  try {
-    for (;;) {
-      const job = await api(`/api/jobs/${jobId}`);
-      if (view.id !== jobId) return; // the card was restarted meanwhile
-      if (job.status === "error") throw new Error(job.error_message || "Falló la descarga.");
-      if (job.status === "cancelled") {
-        setProgress(view, 0, "Descarga cancelada", "", true);
-        announce(`Descarga cancelada: ${view.title}`);
-        endView(view, "cancelled");
+  let failures = 0;
+  for (;;) {
+    let job;
+    try {
+      job = await api(`/api/jobs/${jobId}`);
+      failures = 0;
+    } catch (error) {
+      if (view.id !== jobId || view.ended) return;
+      if (error.status === 404) {
+        failView(view, "sifón ya no tiene registro de esta descarga. Fijate si el archivo está en tu carpeta antes de reintentar.");
         return;
       }
-      if (job.status === "done") {
-        view.saved = Boolean(job.saved);
-        if (job.warning === "INCOMPLETE") {
-          setProgress(view, 100, `Listo, pero puede estar incompleto: ${job.filename}`);
-          view.detail.textContent = "El sitio no entregó algunas partes del video.";
-          view.item.classList.add("warned");
-          announce(`Listo, pero puede estar incompleto: ${view.title}`);
-        } else {
-          setProgress(view, 100, `Listo: ${job.filename}`);
-          announce(`Listo: ${view.title}`);
-        }
-        if (view.saved) {
-          const folder = `Guardado en ${folderOf(job.path)}`;
-          view.detail.textContent = view.detail.textContent ? `${view.detail.textContent} ${folder}.` : `${folder}.`;
-        }
-        view.item.classList.add("done");
-        // With SIFON_OUTPUT_DIR the file is already in a folder of the person's own: the browser
-        // has no copy to write.
-        if (!job.saved) triggerDownload(jobId);
-        endView(view, "done", job.filename);
+      // Not hearing from the server says nothing about the download: it may well be going on.
+      if (failures >= RECONNECT_MS.length) {
+        setProgress(view, null, "Sin conexión con sifón", "La descarga puede seguir en curso.");
+        show(view.recheck, true);
+        announce(`Sin conexión con sifón: ${view.title}`);
         return;
       }
-      if (job.status === "processing") {
-        setProgress(view, 100, "Procesando…");
-      } else if (job.status === "downloading") {
-        setProgress(view, job.percent, "Descargando", formatSpeed(job.speed));
-      } else {
-        setProgress(view, 0, "En cola…");
-      }
-      await sleep(1000);
+      setProgress(view, null, "Reconectando…");
+      await sleep(RECONNECT_MS[failures]);
+      failures += 1;
+      continue;
     }
-  } catch (error) {
-    if (view.id === jobId) failView(view, error.message);
+    if (view.id !== jobId || view.ended) return; // the card was restarted meanwhile
+    if (job.status === "error") {
+      failView(view, job.error_message || "Falló la descarga.");
+      return;
+    }
+    if (job.status === "cancelled") {
+      setProgress(view, 0, "Descarga cancelada", "", true);
+      announce(`Descarga cancelada: ${view.title}`);
+      endView(view, "cancelled");
+      return;
+    }
+    if (job.status === "done") {
+      finishView(view, job);
+      return;
+    }
+    view.queued = job.status === "queued";
+    if (job.status === "processing") {
+      setProgress(view, null, "Procesando…", "Uniendo o convirtiendo el archivo.");
+    } else if (job.status === "downloading") {
+      const left = job.eta ? `faltan ${formatDuration(job.eta)}` : "";
+      const track = { video: "Descargando el video", audio: "Descargando el audio" }[job.track] || "Descargando";
+      setProgress(view, job.percent > 0 ? job.percent : null, track, [formatSpeed(job.speed), left].filter(Boolean).join(" · "));
+    } else {
+      setProgress(view, 0, "En cola…");
+    }
+    syncActivity();
+    await sleep(1000);
   }
 }
 
+const RECONNECT_MS = [1000, 2000, 4000, 8000, 15000];
+
+function recheck(view) {
+  show(view.recheck, false);
+  if (focusLost()) view.cancel.focus();
+  setProgress(view, null, "Reconectando…");
+  watchJob(view);
+}
+
+const WARNINGS = {
+  INCOMPLETE: "El sitio no entregó algunas partes del video.",
+  CONTAINER: "Este video no entra en el formato que elegiste sin perder calidad: quedó en el original.",
+};
+
+function finishView(view, job) {
+  const failed = job.delivery === "failed";
+  view.saved = job.saved;
+  const incomplete = job.warning === "INCOMPLETE";
+  const what = failed ? "Descargado, pero sin guardar" : incomplete ? "Listo, pero puede estar incompleto" : "Listo";
+  const until = job.expires_at ? timeFormat.format(job.expires_at * 1000) : "";
+  const where = job.saved
+    ? `Guardado en ${folderOf(job.path)}.`
+    : failed
+      ? ""
+      : `La copia la guarda tu navegador. sifón conserva el archivo hasta las ${until}.`;
+  setProgress(view, 100, `${what}: ${job.filename}`, [WARNINGS[job.warning], where].filter(Boolean).join(" "));
+  if (failed) setNote(view, `No se pudo guardar en tu carpeta de descargas. Guardá una copia antes de las ${until}.`);
+  view.item.classList.add("done");
+  view.item.classList.toggle("warned", failed || Boolean(job.warning));
+  view.again.textContent = failed ? "Guardar una copia" : "Guardar otra vez";
+  view.again.setAttribute("aria-label", `${view.again.textContent}: ${view.title}`);
+  announce(`${what}: ${view.title}`);
+  // Only without an output folder is the browser the one that writes the copy.
+  if (job.delivery === "temp") triggerDownload(view.id);
+  endView(view, "done", job.filename);
+  if (!job.saved && job.expires_at) expireLater(view, job.expires_at * 1000 - Date.now());
+}
+
+function expireLater(view, delay) {
+  const { attempt } = view;
+  setTimeout(() => {
+    if (view.attempt !== attempt || !views.has(view)) return;
+    const hadFocus = document.activeElement === view.again;
+    show(view.again, false);
+    show(view.retry, true);
+    setNote(view, "");
+    view.detail.textContent = "El archivo temporal ya se borró.";
+    if (hadFocus) view.retry.focus();
+  }, Math.max(0, delay));
+}
+
 async function cancelJob(view) {
+  setNote(view, "");
   if (view.id === null) {
     // Not on the server yet (waiting, or its request is on the way: pumpQueue drops that job).
-    unqueue(view);
+    unqueue(waiting.find((entry) => entry.view === view));
     setProgress(view, 0, "Descarga cancelada", "", true);
     announce(`Descarga cancelada: ${view.title}`);
     endView(view, "cancelled");
@@ -735,7 +955,7 @@ async function cancelJob(view) {
   try {
     await api(`/api/jobs/${view.id}`, { method: "DELETE" });
   } catch (error) {
-    showError(error.message);
+    setNote(view, `No se pudo cancelar. ${error.message}`);
   } finally {
     view.cancel.disabled = false;
     if (focusLost() && !view.cancel.hidden) view.cancel.focus();
@@ -748,16 +968,16 @@ function removeJobView(view) {
   const neighbour = view.item.nextElementSibling || view.item.previousElementSibling;
   cancelAnimationFrame(view.tween);
   view.item.remove();
+  views.delete(view);
   if (!$("jobs").children.length) show($("downloads"), false);
   const target = neighbour && neighbour.querySelector("button:not([hidden])");
   (target || ($("card").hidden ? $("url") : $("download"))).focus();
 }
 
 // --- history --------------------------------------------------------------------------------
-// Off by default. When on, finished and failed downloads are kept in this browser for the
-// chosen number of days; turning it off deletes them.
+// Off by default. When on, the server keeps finished and failed downloads for the chosen number of
+// days; turning it off deletes them.
 
-const HISTORY_KEY = "sifon.history";
 const MAX_HISTORY = 500;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -793,15 +1013,9 @@ function cleanSource(value) {
   return { referer: value.referer, title };
 }
 
-function loadHistory() {
-  let entries = [];
-  try {
-    entries = JSON.parse(localStorage.getItem(HISTORY_KEY));
-  } catch {
-    // unreadable: start empty
-  }
-  if (!Array.isArray(entries)) return [];
+function cleanHistory(entries) {
   const oldest = Date.now() - historyDays() * DAY_MS;
+  let bytes = 2;
   return entries
     .filter((entry) => isPlainObject(entry) && isLink(entry.url) && typeof entry.at === "number" && entry.at >= oldest)
     .map((entry) => ({
@@ -813,19 +1027,15 @@ function loadHistory() {
       filename: typeof entry.filename === "string" ? entry.filename : null,
       at: entry.at,
     }))
-    .filter((entry) => entry.choice !== null);
+    .filter((entry) => entry.choice !== null)
+    .slice(0, MAX_HISTORY)
+    .filter((entry) => {
+      bytes += new Blob([JSON.stringify(entry)]).size + 1;
+      return bytes <= MAX_STATE_BYTES; // newest first: the oldest are the ones that do not fit
+    });
 }
 
-function saveHistory(entries) {
-  const kept = entries.slice(0, MAX_HISTORY);
-  try {
-    if (kept.length) localStorage.setItem(HISTORY_KEY, JSON.stringify(kept));
-    else localStorage.removeItem(HISTORY_KEY);
-  } catch {
-    // storage full or disabled: the history is a convenience
-  }
-  putJson("/api/history", kept).catch(() => {});
-}
+const sameEntry = (a, b) => a.at === b.at && a.url === b.url;
 
 function recordHistory(view, outcome, filename) {
   if (!historyOn()) return;
@@ -838,10 +1048,18 @@ function recordHistory(view, outcome, filename) {
     filename,
     at: Date.now(),
   };
-  saveHistory([entry, ...loadHistory()]);
+  updateDoc("history", (entries) =>
+    historyOn() ? cleanHistory([entry, ...entries.filter((other) => !sameEntry(other, entry))]) : [],
+  );
   renderHistory();
 }
 
+async function clearHistory(saved) {
+  renderHistory();
+  announce((await saved) ? "Historial borrado" : "No se pudo borrar el historial");
+}
+
+const timeFormat = new Intl.DateTimeFormat("es", { timeStyle: "short" });
 const dateFormat = new Intl.DateTimeFormat("es", { dateStyle: "medium", timeStyle: "short" });
 
 function renderHistory() {
@@ -850,11 +1068,10 @@ function renderHistory() {
   show($("history-body"), on);
   $("history-days").value = String(historyDays());
   if (!on) return;
-  const entries = loadHistory();
-  saveHistory(entries); // drops what expired
+  const entries = cleanHistory(docs.history.value);
   show($("history-empty"), entries.length === 0);
   $("history-list").replaceChildren(
-    ...entries.map((entry, index) => {
+    ...entries.map((entry) => {
       const item = $("history-template").content.firstElementChild.cloneNode(true);
       const link = item.querySelector(".history-link");
       link.href = entry.source ? entry.source.referer : entry.url; // the page, not a bare stream
@@ -870,7 +1087,7 @@ function renderHistory() {
       const forget = item.querySelector(".forget");
       forget.setAttribute("aria-label", `Borrar ${entry.title} del historial`);
       forget.addEventListener("click", () => {
-        saveHistory(loadHistory().filter((_, i) => i !== index));
+        updateDoc("history", (kept) => kept.filter((other) => !sameEntry(other, entry)));
         renderHistory();
         $("history-on").focus();
       });
@@ -882,11 +1099,11 @@ function renderHistory() {
 $("history-on").addEventListener("change", () => {
   const on = $("history-on").checked;
   savePrefs({ history: on });
-  if (!on) {
-    saveHistory([]);
-    announce("Historial borrado");
+  if (on) {
+    renderHistory();
+  } else {
+    clearHistory(updateDoc("history", () => []));
   }
-  renderHistory();
 });
 
 $("history-days").addEventListener("change", () => {
@@ -894,10 +1111,11 @@ $("history-days").addEventListener("change", () => {
   renderHistory();
 });
 
-$("history-clear").addEventListener("click", () => {
-  saveHistory([]);
-  renderHistory();
-  announce("Historial borrado");
+$("history-clear").addEventListener("click", () => clearHistory(updateDoc("history", () => [])));
+
+$("save-now").addEventListener("click", async () => {
+  if (await flushState()) announce("Cambios guardados");
+  if (focusLost()) $("history-on").focus();
 });
 
 // --- events ---------------------------------------------------------------------------------
@@ -917,26 +1135,33 @@ function sessionFields(url) {
 $("url-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (locked) return; // Enter in the fixed link must not search again
+  dropSearch();
   showError("");
   show($("with-session"), false);
   show($("card"), false);
   setSearching(true);
-  $("fetch").textContent = "Buscando…";
+  // The search keeps what it was started with: the field can change before the answer arrives.
+  const id = searchId;
+  const from = source;
   const url = $("url").value.trim();
   const session = sessionFields(url);
+  forceSession = false;
+  syncSiteNote();
   try {
-    renderInfo(await postJson("/api/info", { url, ...session }), url, session.use_browser_cookies);
+    const info = await postJson("/api/info", { url, ...session });
+    if (id === searchId) renderInfo(info, url, from, session.use_browser_cookies);
   } catch (error) {
+    if (id !== searchId) return;
     showError(error.message);
     // Private or members-only: the person may well be logged in in their browser.
     if (error.code === "LOGIN_REQUIRED" && sessionBrowser && !session.use_browser_cookies) {
       show($("with-session"), true);
     }
   } finally {
-    forceSession = false;
-    setSearching(false);
-    $("fetch").textContent = "Buscar";
-    if (focusLost()) $("url").focus(); // the search failed: back to the field to fix the link
+    if (id === searchId) {
+      setSearching(false);
+      if (focusLost()) $("url").focus(); // the search failed: back to the field to fix the link
+    }
   }
 });
 
@@ -945,15 +1170,28 @@ $("with-session").addEventListener("click", () => {
   $("url-form").requestSubmit();
 });
 
-// A link typed by hand has nothing to do with the page the bookmarklet came from.
-$("url").addEventListener("input", () => {
+// A new link, typed or pasted, has nothing to do with the running search nor with the page the
+// bookmarklet came from.
+function linkChanged() {
+  dropSearch();
   source = null;
   show($("with-session"), false);
-});
+  syncSiteNote();
+}
+
+$("url").addEventListener("input", linkChanged);
 
 for (const radio of document.querySelectorAll('input[name="mode"]')) {
   radio.addEventListener("change", syncModeOptions);
 }
+
+for (const id of ["subtitles", "audio-lang", "name-template", "gentle", "use-session"]) {
+  $(id).addEventListener("change", syncMoreSummary);
+}
+
+$("forget-site").addEventListener("click", forgetSite);
+
+$("thumb").addEventListener("error", () => show($("thumb"), false));
 
 $("clear").addEventListener("click", resetToSearch);
 
@@ -971,6 +1209,7 @@ $("paste").addEventListener("click", async () => {
     return;
   }
   $("url").value = text;
+  linkChanged();
   $("url-form").requestSubmit();
 });
 
@@ -1089,7 +1328,9 @@ async function init() {
   applyNotifyPref();
   renderHistory();
   try {
-    sessionBrowser = (await api("/api/health")).browser_session || null;
+    const health = await api("/api/health");
+    sessionBrowser = health.browser_session || null;
+    $("where").textContent = health.output_dir ? `Se guarda en ${health.output_dir}.` : "La copia la guarda tu navegador.";
   } catch {
     sessionBrowser = null;
   }

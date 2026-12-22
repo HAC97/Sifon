@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 import uvicorn
 
+from app import notify
 from app.errors import DownloadFailure, ErrorCode
 from app.jobs import JobManager
 from app.main import create_app
+from app.user_state import StateStore
 
 pytestmark = pytest.mark.e2e
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -76,14 +78,20 @@ def fake_runner(job, on_progress):
 
 
 @contextlib.contextmanager
-def running_server(tmp_path, app_options=None, **manager_options):
+def running_server(tmp_path, app_options=None, notifier=None, **manager_options):
+    """A sifón of its own per test: preferences and history live in tmp_path, never in the real profile."""
     JOBS_SEEN.clear()
     SESSIONS_SEEN.clear()
     INFO_SEEN.clear()
     ATTEMPTS.clear()
+    store = (app_options or {}).get("state") or StateStore(tmp_path / "ui")
+    if notifier is not None:  # wired like create_app does with the real one
+        manager_options["on_finish"] = notify.in_background(
+            notify.listener(notifier, lambda: store.get("prefs").get("notify") is True)
+        )
     manager = JobManager(tmp_path / "jobs", fake_runner, **manager_options)
     app = create_app(manager=manager, info_fetcher=fake_info, url_validator=lambda u: u,
-                     **{"profile_finder": lambda: None, **(app_options or {})})
+                     **{"profile_finder": lambda: None, "state": store, **(app_options or {})})
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -446,62 +454,219 @@ def test_choices_are_not_remembered_without_a_download(server, page):
 
 def test_broken_saved_preferences_fall_back_to_the_defaults(server, page):
     page.goto(server)
-    page.evaluate("localStorage.setItem('sifon.prefs', '{not json')")
+    page.evaluate("localStorage.setItem('sifon.prefs', '{not json')")  # left by an older version
     search(page, server)
     assert page.is_checked('input[value="video"]') and page.input_value("#height") == "best"
-    page.evaluate("localStorage.setItem('sifon.prefs', JSON.stringify({sites: 5, height: 'x', container: 'avi'}))")
+    page.request.put(f"{server}/api/prefs", data={"sites": 5, "height": "x", "container": "avi"})
     search(page, server)
     assert page.input_value("#height") == "best" and page.input_value("#container") == "mp4"
 
 
 # --- notification when a download ends ------------------------------------------------------------
 
-# Records notifications instead of showing them, and makes the page look unfocused (the person
-# went to another window), which is the only case in which sifón notifies.
-FAKE_NOTIFICATIONS = """
-window.__shown = [];
-window.__answer = 'granted';
-class FakeNotification {
-  constructor(title, options) { window.__shown.push([title, options.body]); }
-  static get permission() { return localStorage.getItem('fake-permission') || 'default'; }
-  static requestPermission() {
-    localStorage.setItem('fake-permission', window.__answer);
-    return Promise.resolve(window.__answer);
-  }
-}
-window.Notification = FakeNotification;
-document.hasFocus = () => false;
-"""
+
+def saved(page, name):
+    """Waits for the PUT of a document that the action inside the `with` sets off."""
+    return page.expect_response(lambda res: res.url.endswith(f"/api/{name}") and res.request.method == "PUT" and res.ok)
 
 
-def test_notification_when_a_download_ends_out_of_sight(server, page):
-    page.add_init_script(FAKE_NOTIFICATIONS)
-    search(page, server)
+def test_the_server_notifies_only_when_asked_and_never_on_cancel(tmp_path, page):
+    told = []
+    with running_server(tmp_path, notifier=lambda job: told.append((job.status, job.url))) as server:
+        search(page, server)
+        download_and_wait(page)
+        with saved(page, "prefs"):
+            page.check("#notify")
+        page.reload()
+        page.wait_for_function("document.getElementById('notify').checked")  # the choice survives a reload
+
+        search(page, server, "https://fail.example/v")
+        page.click("#download")
+        page.wait_for_selector(f"{JOB}.failed")
+        page.click("#clear")
+        search_another(page, "https://hang.example/v")
+        page.click("#download")
+        page.wait_for_selector(f"{JOB} .cancel:not([hidden])")
+        page.click(f"{JOB} .cancel")
+        page.wait_for_selector(f"{JOB} .remove:not([hidden])")
+        page.click("#clear")
+        search_another(page)
+        download_and_wait(page)
+        page.wait_for_timeout(200)  # the notice goes out in a thread of its own
+    assert [entry for entry in told if entry[0] != "cancelled"] == [
+        ("error", "https://fail.example/v"), ("done", "https://example.com/other")
+    ]
+    assert all(notify.toast_for(type("J", (), {"status": status})) is None for status, _ in told if status == "cancelled")
+
+
+# --- where the file ends up -----------------------------------------------------------------------
+
+
+def test_a_saved_file_offers_its_folder_and_says_so_in_its_card_when_it_is_gone(tmp_path, page):
+    shown = []
+    with running_server(tmp_path, app_options={"revealer": shown.append}, output_dir=tmp_path / "out") as server:
+        search(page, server)
+        assert str(tmp_path / "out") in page.text_content("#where")
+        page.click("#download")
+        page.wait_for_selector(f"{JOB} .reveal:not([hidden])")
+        assert not page.is_visible(f"{JOB} .again")
+        assert str(tmp_path / "out") in page.inner_text(f"{JOB} .detail")
+        with page.expect_response("**/reveal"):
+            page.click(f"{JOB} .reveal")
+        assert shown == [tmp_path / "out" / "clip.mp4"]
+
+        (tmp_path / "out" / "clip.mp4").unlink()
+        page.click(f"{JOB} .reveal")
+        page.wait_for_selector(f"{JOB} .job-note:not([hidden])")
+        assert "ya no está" in page.inner_text(f"{JOB} .job-note")
+        assert not page.is_visible("#error")
+
+
+def test_a_file_that_could_not_be_saved_asks_for_a_copy_and_expires(tmp_path, page):
+    (tmp_path / "blocked").write_bytes(b"")
+    with running_server(tmp_path, output_dir=tmp_path / "blocked", ttl_seconds=4) as server:
+        search(page, server)
+        page.click("#download")
+        page.wait_for_selector(f"{JOB} .again:not([hidden])")
+        assert "sin guardar" in page.inner_text(f"{JOB} .status")
+        assert "No se pudo guardar" in page.inner_text(f"{JOB} .job-note")
+        with page.expect_download() as copy:
+            page.click(f"{JOB} .again")
+        assert Path(copy.value.path()).read_bytes() == b"data"
+        page.wait_for_selector(f"{JOB} .again", state="hidden")
+        assert "ya se borró" in page.inner_text(f"{JOB} .detail")
+
+
+# --- late answers and a server that stops answering -------------------------------------------------
+
+# Holds the answers of the requests that match until the test lets them go.
+HOLD = """([path, method]) => {
+    const real = window.fetch;
+    window.held = [];
+    window.fetch = (url, options = {}) => {
+        const answer = real(url, options);
+        if (!String(url).endsWith(path) || (options.method || "GET") !== method) return answer;
+        return new Promise((resolve) => window.held.push(() => resolve(answer)));
+    };
+}"""
+
+
+def test_the_answer_to_a_replaced_link_is_ignored(server, page):
+    page.goto(picker_url(server))
+    page.evaluate(HOLD, ["/api/info", "POST"])
+    page.click("#use-source")  # A: comes from another page, with its title and referer
+    page.fill("#url", "https://example.com/small")
+    assert page.is_enabled("#fetch")
+    page.click("#fetch")
+    page.wait_for_function("window.held.length === 2")
+    page.evaluate("window.held[1]()")
+    page.wait_for_selector("#card:not([hidden])")
+    page.evaluate("window.held[0]()")
+    page.wait_for_timeout(200)
+    assert page.input_value("#url") == "https://example.com/small"
+    assert page.inner_text("#title") == TITLE
     download_and_wait(page)
-    assert page.evaluate("window.__shown") == []  # off until the person asks for it
-
-    page.check("#notify")
-    page.click("#clear")
-    search_another(page)
-    download_and_wait(page)
-    assert page.evaluate("window.__shown") == [["Descarga lista", TITLE]]
-
-    page.reload()  # the choice survives a reload
-    search(page, server, "https://fail.example/v")
-    page.click("#download")
-    page.wait_for_selector(f"{JOB}.failed")
-    assert page.evaluate("window.__shown") == [["Falló la descarga", TITLE]]
+    assert SESSIONS_SEEN[-1]["url"] == "https://example.com/small" and SESSIONS_SEEN[-1]["referer"] is None
 
 
-def test_notification_permission_refused_unchecks_and_explains(server, page):
-    page.add_init_script(FAKE_NOTIFICATIONS + "window.__answer = 'denied';")
+def test_editing_the_link_during_a_search_drops_it(server, page):
+    page.goto(server)
+    page.evaluate(HOLD, ["/api/info", "POST"])
+    page.fill("#url", "https://example.com/v")
+    page.click("#fetch")
+    page.fill("#url", "https://example.com/other")
+    page.evaluate("window.held[0]()")
+    page.wait_for_timeout(200)
+    assert not page.is_visible("#card") and page.inner_text("#fetch") == "Buscar"
+
+
+def test_retrying_before_the_first_request_answers_starts_a_second_job(server, page):
     search(page, server, "https://hang.example/v")
+    page.evaluate(HOLD, ["/api/jobs", "POST"])
     page.click("#download")
-    page.wait_for_selector("#downloads:not([hidden])")
-    page.click("#notify")  # not check(): the page unchecks it again on purpose
-    page.wait_for_selector("#error:not([hidden])")
-    assert "permiso" in page.inner_text("#error")
-    assert not page.is_checked("#notify")
+    page.wait_for_function("window.held.length === 1")
+    page.click(f"{JOB} .cancel")
+    page.click(f"{JOB} .retry")
+    page.evaluate("window.held[0]()")
+    page.wait_for_function("window.held.length === 2")
+    assert page.get_attribute(JOB, "data-job") is None  # not tied to the first job
+    page.evaluate("window.held[1]()")
+    page.wait_for_function("document.querySelector('.job').dataset.job")
+    page.wait_for_function("document.querySelector('.job .status').textContent.includes('Descargando')")
+    page.click(f"{JOB} .cancel")
+    page.wait_for_function("!document.body.classList.contains('busy')")
+    assert page.evaluate("running") == 0
+
+
+def test_losing_the_server_for_a_moment_is_not_a_failed_download(server, page):
+    search(page, server)
+    failures = []
+
+    def flaky(route):
+        if route.request.method == "GET" and len(failures) < 2:
+            failures.append(1)
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/api/jobs/*", flaky)
+    with page.expect_download():
+        page.click("#download")
+        page.wait_for_function("document.querySelector('.job .status').textContent.includes('Reconectando')")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+    assert len(JOBS_SEEN) == 1 and page.locator(".job").count() == 1
+
+
+def test_after_giving_up_the_download_can_be_checked_again(server, page):
+    search(page, server)
+    page.evaluate("RECONNECT_MS.length = 1")
+    page.route("**/api/jobs/*", lambda route: route.abort())
+    page.click("#download")
+    page.wait_for_selector(f"{JOB} .recheck:not([hidden])")
+    assert "puede seguir" in page.inner_text(f"{JOB} .detail") and not page.is_visible(f"{JOB} .retry")
+    page.unroute("**/api/jobs/*")
+    with page.expect_download():
+        page.click(f"{JOB} .recheck")
+    page.wait_for_selector(f"{JOB} .again:not([hidden])")
+    assert len(JOBS_SEEN) == 1
+
+
+# --- layout ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("width, height", [(1084, 740), (744, 500)])  # the initial and the smallest window, inside
+def test_the_result_and_its_button_fit_in_the_window(server, page, width, height):
+    page.set_viewport_size({"width": width, "height": height})
+    search(page, server)
+    page.evaluate("show($('thumb'), true)")
+    for selector in ("#title", ".seg", "#height", "#download"):
+        box = page.locator(selector).bounding_box()
+        assert box["y"] >= 0 and box["y"] + box["height"] <= height, selector
+
+
+def test_long_names_do_not_widen_a_narrow_page(tmp_path, page):
+    page.set_viewport_size({"width": 360, "height": 740})
+    with running_server(tmp_path, output_dir=tmp_path / ("x" * 200)) as server:
+        search(page, server, "https://example.com/multi")
+        page.click("#more summary")
+        page.click("#download")
+        page.wait_for_selector(f"{JOB} .reveal:not([hidden])")
+        assert page.evaluate("document.documentElement.scrollWidth") <= 360
+        card = page.locator("#card").bounding_box()
+        for selector in ("#download", "#container", "#more", f"{JOB} .detail"):
+            box = page.locator(selector).bounding_box()
+            assert box["x"] + box["width"] <= card["x"] + card["width"], selector
+
+
+def test_the_activity_next_to_the_button_counts_every_stage(tmp_path, page):
+    with running_server(tmp_path, max_workers=1, max_queue=1) as server:
+        search(page, server, "https://example.com/hanglist")
+        page.click("#download")
+        page.wait_for_function("document.getElementById('activity').textContent === 'Descargas: 1 en curso, 1 pendiente'")
+        assert "Lugar 1" in page.inner_text(".job:nth-child(1) .detail")
+        page.click(".job:nth-child(1) .cancel")
+        page.click(".job:nth-child(2) .cancel")
+        page.wait_for_selector("#activity", state="hidden")
 
 
 # --- keyboard focus, screen-reader announcement and high contrast (antislop audit 001) ---------
@@ -728,17 +893,19 @@ def test_subtitles_are_not_offered_for_audio_only(server, page):
 def test_history_is_off_until_turned_on(server, page):
     search(page, server)
     download_and_wait(page)
-    assert page.evaluate("localStorage.getItem('sifon.history')") is None
+    assert page.request.get(f"{server}/api/history").json() == []
     assert not page.is_visible("#history-body")
 
 
 def test_history_keeps_downloads_and_offers_them_again(server, page):
     page.goto(server)
-    page.check("#history-on")
+    with saved(page, "prefs"):
+        page.check("#history-on")
     assert page.is_visible("#history-empty")
     search(page, server)  # reload: the setting survives
     assert page.is_checked("#history-on")
-    download_and_wait(page)
+    with saved(page, "history"):
+        download_and_wait(page)
     page.wait_for_selector(".history-item")
     assert page.get_attribute(".history-link", "href") == "https://example.com/v"
     assert page.inner_text(".history-link") == TITLE
@@ -753,7 +920,8 @@ def test_history_keeps_downloads_and_offers_them_again(server, page):
     page.click(".history-item .forget")
     assert page.locator(".history-item").count() == 1
     page.uncheck("#history-on")  # turning it off deletes it
-    assert page.evaluate("localStorage.getItem('sifon.history')") is None
+    page.wait_for_function("document.getElementById('announce').textContent === 'Historial borrado'")
+    assert page.request.get(f"{server}/api/history").json() == []
     assert not page.is_visible("#history-body")
 
 
@@ -769,10 +937,79 @@ def test_history_forgets_old_entries_and_ignores_tampered_ones(server, page):
             'basura',
         ]));
     }""")
+    # What an older version left in the browser moves to the server, once.
     page.reload()
+    page.wait_for_selector(".history-link")
     assert page.locator(".history-link").all_inner_texts() == ["nuevo"]
-    assert len(page.evaluate("JSON.parse(localStorage.getItem('sifon.history'))")) == 1
+    assert [entry["title"] for entry in page.request.get(f"{server}/api/history").json()] == ["nuevo"]
+    assert page.evaluate("localStorage.length") == 0
 
+
+OLD_COPY = """() => {
+    localStorage.setItem('sifon.prefs', JSON.stringify({history: true}));
+    localStorage.setItem('sifon.history', JSON.stringify([
+        {url: 'https://example.com/ghost', title: 'fantasma', choice: {mode: 'audio'}, status: 'done', at: Date.now()}]));
+}"""
+
+
+def test_a_deleted_history_does_not_come_back_from_another_window(server, page):
+    page.goto(server)
+    with saved(page, "prefs"):
+        page.check("#history-on")
+    other = page.context.browser.new_context().new_page()
+    other.goto(server)
+    other.wait_for_function("document.getElementById('history-on').checked")
+    other.evaluate(OLD_COPY)
+
+    page.uncheck("#history-on")
+    page.wait_for_function("document.getElementById('announce').textContent === 'Historial borrado'")
+    # The other window still believes the history is on: what it records must not be kept.
+    other.evaluate("recordHistory({url: 'https://example.com/x', title: 'x', choice: currentChoiceStub, source: null}, 'done', null)"
+                   .replace("currentChoiceStub", "{mode: 'audio'}"))
+    other.wait_for_function("!document.getElementById('history-on').checked")
+    other.reload()
+    other.wait_for_load_state("networkidle")
+    assert page.request.get(f"{server}/api/history").json() == []
+    with saved(page, "prefs"):
+        page.check("#history-on")
+    other.evaluate(OLD_COPY)
+    other.reload()
+    other.wait_for_load_state("networkidle")
+    assert page.request.get(f"{server}/api/history").json() == []
+
+
+def test_two_windows_add_to_the_same_history(server, page):
+    page.goto(server)
+    with saved(page, "prefs"):
+        page.check("#history-on")
+    other = page.context.new_page()
+    other.goto(server)
+    other.wait_for_function("document.getElementById('history-on').checked")
+    record = "(name) => { recordHistory({url: 'https://example.com/' + name, title: name, choice: {mode: 'audio'}, source: null}, 'done', null); return writing; }"
+    assert page.evaluate(record, "a") is True
+    assert other.evaluate(record, "b") is True
+    assert sorted(entry["title"] for entry in page.request.get(f"{server}/api/history").json()) == ["a", "b"]
+
+
+def test_what_could_not_be_saved_is_said_and_can_be_saved_later(server, page):
+    page.goto(server)
+    page.wait_for_load_state("networkidle")
+    page.route("**/api/prefs", lambda route: route.fulfill(status=503, body="{}"))
+    page.check("#history-on")
+    page.wait_for_selector("#unsaved:not([hidden])")
+    page.unroute("**/api/prefs")
+    page.click("#save-now")
+    page.wait_for_selector("#unsaved", state="hidden")
+    assert page.request.get(f"{server}/api/prefs").json()["history"] is True
+
+
+def test_the_page_works_without_browser_storage(server, page):
+    page.add_init_script("Object.defineProperty(window, 'localStorage', { get() { throw new Error('blocked'); } });")
+    page.goto(server)
+    with saved(page, "prefs"):
+        page.check("#history-on")
+    page.reload()
+    page.wait_for_function("document.getElementById('history-on').checked")
 
 # --- from other pages -----------------------------------------------------------------------------
 
@@ -915,8 +1152,11 @@ def test_a_private_video_offers_to_try_with_the_browser_session(tmp_path, page):
         assert "con tu sesión" in page.inner_text(f"{JOB} .job-sub")
 
         page.click("#clear")  # the site is remembered: the next search uses the session right away
+        page.fill("#url", "https://example.com/members/2")
+        assert page.inner_text("#site-note-text") == "En example.com se usa tu sesión de Zen."  # before searching
         search_another(page, "https://example.com/members/2")
         assert INFO_SEEN[-1]["use_browser_cookies"] is True
+        assert "con tu sesión" in page.inner_text("#more summary")
 
         assert page.get_attribute("#more", "open") is not None  # "Más opciones" stays open between searches
         assert page.is_checked("#use-session")
@@ -937,3 +1177,18 @@ def test_without_a_browser_profile_the_session_is_never_offered(server, page):
     search_another(page)
     page.click("#more summary")
     assert not page.is_visible("#session-opt")
+
+
+def test_a_remembered_site_can_be_forgotten(tmp_path, page):
+    store = StateStore(tmp_path / "ui")
+    store.put("prefs", {"sites": {"example.com": "audio", "other.example": "audio"}, "session_sites": ["example.com"]})
+    from app.browser_cookies import BrowserProfile
+
+    options = {"state": store, "profile_finder": lambda: BrowserProfile("Zen", tmp_path)}
+    with running_server(tmp_path, app_options=options) as server:
+        search(page, server)
+        assert page.inner_text("#site-note-text") == "En example.com se usa solo audio y tu sesión de Zen."
+        with saved(page, "prefs"):
+            page.click("#forget-site")
+        assert not page.is_visible("#site-note") and not page.is_checked("#use-session")
+        assert store.get("prefs") == {"sites": {"other.example": "audio"}, "session_sites": []}

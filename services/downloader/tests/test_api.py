@@ -478,9 +478,31 @@ def test_history_round_trips_as_a_list(make_client, tmp_path):
 
     client = make_client(state=StateStore(tmp_path / "ui"))
     assert client.get("/api/history").json() == []
-    entries = [{"url": "https://example.com/v", "title": "T", "at": 1}]
+    entries = [{"url": "https://example.com/v", "title": "T", "at": time.time() * 1000}]
+    assert client.put("/api/history", json=entries).status_code == 412  # off until the person turns it on
+    client.put("/api/prefs", json={"history": True})
     assert client.put("/api/history", json=entries).json() == {"ok": True}
     assert client.get("/api/history").json() == entries
+
+
+def test_a_write_over_an_old_revision_is_refused(make_client, tmp_path):
+    from app.user_state import StateStore
+
+    client = make_client(state=StateStore(tmp_path / "ui"))
+    read = client.get("/api/prefs").headers["ETag"]
+    assert read == '"none"'  # never saved: the only state an old browser copy may be moved into
+    saved = client.put("/api/prefs", json={"a": 1}, headers={"If-Match": read})
+    assert saved.headers["ETag"] == client.get("/api/prefs").headers["ETag"] != read
+    assert client.put("/api/prefs", json={"b": 2}, headers={"If-Match": read}).status_code == 412
+    assert client.get("/api/prefs").json() == {"a": 1}
+
+
+def test_a_document_that_cannot_be_read_is_an_error_and_not_an_empty_one(make_client, tmp_path):
+    from app.user_state import StateStore
+
+    (tmp_path / "ui" / "prefs.json").mkdir(parents=True)  # reading a folder as a file fails everywhere
+    client = make_client(state=StateStore(tmp_path / "ui"))
+    assert client.get("/api/prefs").status_code == 503
 
 
 def test_prefs_must_be_an_object_and_history_a_list(make_client, tmp_path):
